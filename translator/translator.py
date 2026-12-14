@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.56"
+APP_VERSION = "1.5.57"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -461,6 +461,65 @@ def exclude_from_capture(hwnd: int) -> None:
 
 def frame_hwnd(win: tk.Misc) -> int:
     return int(win.wm_frame(), 16)
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int]:
+    """Рабочая область (без панели задач) монитора, на котором точка x, y: left, top, right, bottom."""
+    try:
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        user32.MonitorFromPoint.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        monitor = user32.MonitorFromPoint(wintypes.POINT(x, y), 2)  # MONITOR_DEFAULTTONEAREST
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(info)
+        if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            work = info.rcWork
+            if work.right > work.left and work.bottom > work.top:
+                return work.left, work.top, work.right, work.bottom
+    except Exception:  # noqa: BLE001
+        pass
+    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def _frame_extra(win: tk.Misc) -> tuple[int, int, int]:
+    """Сколько добавляет рамка окна Windows к размеру содержимого: ширина, высота, отступ от края экрана."""
+    scale = win.winfo_fpixels("1i") / 96
+    return int(16 * scale), int(40 * scale), int(8 * scale)
+
+
+def show_near_cursor(win: tk.Toplevel) -> None:
+    """Показывает окно рядом с курсором — обычно это меню у часов — целиком на экране того же монитора,
+    не под панелью задач. Окно должно быть скрыто (withdraw), чтобы не мелькнуло в углу экрана."""
+    win.update_idletasks()
+    px, py = win.winfo_pointerxy()
+    left, top, right, bottom = monitor_work_area(px, py)
+    extra_w, extra_h, margin = _frame_extra(win)
+    width, height = win.winfo_reqwidth() + extra_w, win.winfo_reqheight() + extra_h
+    x = px - width + 4 * margin   # левее курсора: у часов места справа нет
+    y = py - height - margin      # над курсором
+    x = max(left + margin, min(x, right - width - margin))
+    y = max(top + margin, min(y, bottom - height - margin))
+    win.geometry(f"+{x}+{y}")
+    win.deiconify()
+
+
+def keep_on_screen(win: tk.Toplevel) -> None:
+    """Окно выросло (например, добавились вложения) — если низ ушёл под панель задач, поднимаем его."""
+    try:
+        win.update_idletasks()
+        x, y = win.winfo_x(), win.winfo_y()
+        left, top, right, bottom = monitor_work_area(x + 20, y + 20)
+        extra_w, extra_h, margin = _frame_extra(win)
+        overflow = y + win.winfo_reqheight() + extra_h - (bottom - margin)
+        if overflow > 0:
+            win.geometry(f"+{x}+{max(top + margin, y - overflow)}")
+    except tk.TclError:
+        pass
 
 
 def window_rect(win: tk.Misc) -> tuple[int, int, int, int]:
@@ -2234,6 +2293,7 @@ class HotkeyDialog:
         self.waiting_for: str | None = None
         c = COLORS
         self.win = tk.Toplevel(ui.root)
+        self.win.withdraw()  # покажем рядом с курсором, когда всё построено
         self.win.title("Горячие клавиши")
         self.win.configure(bg=c["bg"], padx=14, pady=12)
         self.win.attributes("-topmost", True)
@@ -2262,6 +2322,7 @@ class HotkeyDialog:
         self._refresh()
         ui.suspend_hotkeys()  # иначе нажатое сочетание перехватит сама программа
         self.win.update_idletasks()
+        show_near_cursor(self.win)
         force_foreground(frame_hwnd(self.win))
         self.win.focus_force()
 
@@ -2330,6 +2391,7 @@ class DeepLKeyDialog:
         self.ui = ui
         c = COLORS
         self.win = tk.Toplevel(ui.root)
+        self.win.withdraw()  # покажем рядом с курсором, когда всё построено
         self.win.title("Ключ DeepL")
         self.win.configure(bg=c["bg"], padx=14, pady=12)
         self.win.attributes("-topmost", True)
@@ -2375,6 +2437,7 @@ class DeepLKeyDialog:
         tk.Button(bottom, text="Сохранить и переводить через DeepL", command=self.save, relief="flat", bg="#7c5cff",
                   fg=c["fg"], font=font, padx=10).pack(side="right", padx=6)
         self.win.update_idletasks()
+        show_near_cursor(self.win)
         force_foreground(frame_hwnd(self.win))
         self.entry.focus_force()
 
@@ -2417,6 +2480,7 @@ class GeminiKeyDialog:
         self._result: tuple | None = None
         c = COLORS
         self.win = tk.Toplevel(ui.root)
+        self.win.withdraw()  # покажем рядом с курсором, когда всё построено
         self.win.title("Gemini — нейросеть для перевода")
         self.win.configure(bg=c["bg"], padx=14, pady=12)
         self.win.attributes("-topmost", True)
@@ -2461,6 +2525,7 @@ class GeminiKeyDialog:
             tk.Button(bottom, text="Выключить Gemini", command=self.turn_off, relief="flat", bg="#4a2633",
                       fg=c["fg"], font=font, padx=10).pack(side="left")
         self.win.update_idletasks()
+        show_near_cursor(self.win)
         force_foreground(frame_hwnd(self.win))
         self.entry.focus_force()
 
@@ -2604,6 +2669,7 @@ class FeedbackDialog:
         self.ui = ui
         c = COLORS
         self.win = tk.Toplevel(ui.root)
+        self.win.withdraw()  # покажем рядом с курсором, когда всё построено
         self.win.title("Сообщить о проблеме")
         self.win.configure(bg=c["bg"], padx=14, pady=12)
         self.win.attributes("-topmost", True)
@@ -2650,6 +2716,7 @@ class FeedbackDialog:
         for widget in (self.win, self.text, self.contact):
             widget.bind("<Control-KeyPress>", self._on_ctrl_key)
         self.win.update_idletasks()
+        show_near_cursor(self.win)
         force_foreground(frame_hwnd(self.win))
         self.text.focus_force()
 
@@ -2778,6 +2845,7 @@ class FeedbackDialog:
                       fg=c["muted"], activebackground="#3a2030", activeforeground="#ff8a8a",
                       font=("Segoe UI", 9), padx=6, bd=0, cursor="hand2").pack(side="right")
         self.files_box.pack(fill="x", after=self.tools, pady=(0, 6))
+        keep_on_screen(self.win)
 
     def send(self) -> None:
         text = self.text.get("1.0", "end").strip()
