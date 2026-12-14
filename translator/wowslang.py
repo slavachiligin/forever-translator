@@ -26,6 +26,10 @@ NOTES: dict[str, str] = {
     "boe": "персональный при надевании",
     "bis": "лучший предмет для класса",
     "res": "резерв",
+    "innervate": "«Озарение» друида — восстанавливает ману",
+    "innervated": "получил «Озарение» друида — восстановление маны",
+    "innerv": "«Озарение» друида — восстанавливает ману",
+    "fd": "«Притвориться мёртвым» — охотник сбрасывает агро",
     "loot": "добыча",
     # --- набор и торговля
     "lf": "ищу",
@@ -277,7 +281,7 @@ UNAMBIGUOUS = {
     "rfc", "vc", "sfk", "bfd", "gnomer", "rfk", "rfd", "ulda", "zf", "mara", "brd", "lbrs", "ubrs", "dme", "dmw",
     "dmn", "strat", "strath", "scholo", "scholomance", "mc", "ony", "bwl", "zg", "aq20", "aq40", "naxx",
     "uc", "org", "tb", "sw", "xr", "brm", "epl", "wpl", "stv", "dmf", "wsg", "fs", "hoj", "tf", "lhh", "dft", "toep", "mt", "ot",
-    "crusader", "sum", "123", "taunt", "taunts", "taunted", "taunting", "rotation", "rota", "wf", "wbs", "bok", "bom", "salv", "motw", "t0", "t0.5", "t1", "t2", "t2.5", "t3", "d1", "d2",
+    "crusader", "innervate", "innervated", "innerv", "fd", "sum", "123", "taunt", "taunts", "taunted", "taunting", "rotation", "rota", "wf", "wbs", "bok", "bom", "salv", "motw", "t0", "t0.5", "t1", "t2", "t2.5", "t3", "d1", "d2",
 }
 _IN_RE = re.compile(r"(?<![\w>{.])(" + "|".join(sorted((re.escape(k) for k in NOTES), key=len, reverse=True))
                     + r")(?![\w>}]|\.\d)", re.IGNORECASE)

@@ -231,6 +231,12 @@ GLOSSARY: dict[str, tuple[str | None, str]] = {
     "rebuff": ("en", "перебаффаемся"), "buff": ("en", "баффаемся"),
     "need roll": ("en", "ролл «Нужно»"), "need rolls": ("en", "роллы «Нужно»"), "greed roll": ("en", "ролл «Не откажусь»"),
     "roll need": ("en", "ролл «Нужно»"), "roll greed": ("en", "ролл «Не откажусь»"), "roll pls": ("en", "роллим, пожалуйста"),
+    # «ready roll» → Яндекс «готовый рулет»: roll — бросок /roll за добычу
+    "roll": ("en", "роллим (бросок /roll за добычу)"), "ready roll": ("en", "готово, роллим"),
+    "rdy roll": ("en", "готово, роллим"), "roll now": ("en", "роллим сейчас"), "pls roll": ("en", "роллим, пожалуйста"),
+    "roll plz": ("en", "роллим, пожалуйста"), "plz roll": ("en", "роллим, пожалуйста"), "go roll": ("en", "роллим"),
+    "roll it": ("en", "роллим"), "all roll": ("en", "все роллят"), "everyone roll": ("en", "все роллят"),
+    "roll guys": ("en", "роллим, ребята"), "ok roll": ("en", "хорошо, роллим"),
     "ready": ("en", "готов"), "ready?": ("en", "готовы?"), "rdy?": ("en", "готовы?"), "we in": ("en", "мы готовы"),
     "loot plz": ("en", "залутайте, пожалуйста"),
     "full": ("en", "группа собрана"),
@@ -326,6 +332,15 @@ _ABBREVIATION_RE = re.compile(r"\b(" + "|".join(map(re.escape, ABBREVIATIONS)) +
 _PULL_OBJECT = r"(?:the|that|this|those|these|it|them|him|her|mobs?|boss|pack|trash|room|adds|more)"
 _MARKS = "skull|cross|moon|square|triangle|diamond|circle|star"
 _GAME_RULES = [
+    # аддон добычи Gargul в рейде: «Gargul: 5 seconds to roll!» → Яндекс «5 секунд на раскатывание»
+    (re.compile(r"^(?:gargul|gargu|gargl|garg|grl|gl)\s*:\s*(?=.*\brol)", re.IGNORECASE), "Gargul: "),
+    (re.compile(r"\bstop\s+(?:your\s+)?rol+s?\b", re.IGNORECASE), "the roll has ended"),
+    (re.compile(r"\b(?:you\s+have\s+)?(\d+)\s*(?:seconds?|secs?|se\s*s)\s+to\s+rol+\s+on\b", re.IGNORECASE),
+     r"\1 seconds left to roll for"),
+    # то же, но распознавание съело буквы: «Grl: You have 15 ss t rl n [Ремень…]» — формат у Gargul всегда один
+    (re.compile(r"^(Gargul: )you\s+have\s+(\d+)\s+\S{1,8}\s+\S{1,3}\s+\S{1,5}\s+\S{1,3}\s+(?=\[)", re.IGNORECASE),
+     r"\1\2 seconds left to roll for "),
+    (re.compile(r"\b(\d+)\s*(?:seconds?|secs?|se\s*s)\s+to\s+rol+\b", re.IGNORECASE), r"\1 seconds left to roll"),
     # «next pack very hard» → Яндекс «в следующий раз упаковываются»: pack — группа мобов
     (re.compile(r"\b(next|this|that|the|big|first|last|second|third|1st|2nd|3rd)\s+pack\b(?!\s+of\b)", re.IGNORECASE),
      r"\1 pack of mobs"),
@@ -462,6 +477,8 @@ _RU_GAME_FIXES = [
     (re.compile(r"\b(ха)(?:\s*-\s*ха)+\b", re.IGNORECASE), r"\1ха"),  # «haha» → «ха - ха» → «хаха»
     (re.compile(r"\b(м|тв)оя нагрудная пластина\b", re.IGNORECASE), r"\1ой нагрудник"),
     (re.compile(r"\bпрокатит(?:ь|ься|есь)\b", re.IGNORECASE), "ролл"),  # «need roll» → «нужно прокатиться»
+    (re.compile(r"/\s*бросо?к\w*", re.IGNORECASE), "/roll"),  # команда игры, а не «/ бросок»
+    (re.compile(r"\bраскатывани\w*", re.IGNORECASE), "ролл"),
     (re.compile(r"\bвзбодрит(?:есь|ься)\b", re.IGNORECASE), "баффаемся"),  # «buff up»
     (re.compile(r"\bнагрудная пластина\b", re.IGNORECASE), "нагрудник"),
 ]
