@@ -1,0 +1,40 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12.10"
+          cache: pip
+
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Test, build, self-test, package
+        shell: pwsh
+        run: ./build.ps1 -CI
+
+      - name: Upload unsigned build
+        uses: actions/upload-artifact@v7
+        with:
+          name: ForeverTranslator-unsigned
+          path: |
+            dist/ForeverTranslatorSetup.exe
+            dist/ForeverTranslator.zip
+          if-no-files-found: error

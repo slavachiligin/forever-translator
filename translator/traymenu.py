@@ -1,0 +1,1040 @@
+"""Меню у часов в стиле программы: тёмное, с переключателями и раскрывающимися списками.
+
+Заменяет стандартное меню Windows. Действия — те же, что у старого меню ("tray", действие),
+поэтому вся логика осталась в translator.py; здесь только внешний вид и раскладка.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import time
+import tkinter as tk
+
+C = {
+    "bg": "#16171e", "hover": "#252836", "border": "#30344a", "card": "#1e2030",
+    "text": "#eceef4", "muted": "#8b90a7", "faint": "#5d6178",
+    "accent": "#7c5cff", "off": "#3a3e52", "knob": "#ffffff",
+    "green": "#43d17a", "gold": "#ffc94a", "danger": "#ff6b6b",
+}
+WIDTH = 340  # при масштабе Windows 100%; шире — если содержимое не влезает или экран крупнее
+# подменю, открытые изнутри другого подменю (ключи — из «Переводчика»), и подменю-формы, которые не
+# закрываются, если мышь случайно прошла по главному меню (там вводят ключ или ждут сочетание клавиш)
+PARENT = {"gemini_key": "translator", "deepl_key": "translator"}
+STICKY = {"hotkeys", "gemini_key", "deepl_key"}
+
+
+class TrayMenu:
+    def __init__(self, ui, helpers: dict):
+        """helpers: hotkey_label, autostart_enabled, own_modes, providers, provider_order, frame_hwnd,
+        icon_path, version."""
+        self.ui = ui
+        self.h = helpers
+        self.win: tk.Toplevel | None = None
+        self.body: tk.Frame | None = None
+        self.expanded: set[str] = set()
+        self.anchor = (0, 0)
+        self.main_body: tk.Frame | None = None
+        self.fly: tk.Toplevel | None = None       # подменю сбоку
+        self.fly_body: tk.Frame | None = None
+        self.fly_page: str | None = None          # translator / settings
+        self._anchor_rows: dict[str, tk.Frame] = {}
+        self._hover_job = None  # отложенное открытие/закрытие подменю при наведении
+        self._fg_at_open = None  # какое окно было активным, когда меню открылось (обычно панель задач)
+        self.closed_at = 0.0
+        self._icon = None
+        self._capture_key: str | None = None    # какое действие ждёт новое сочетание клавиш
+        self._capture_msg: tuple[str, str] | None = None
+        self._typed: dict[str, str] = {}        # что введено в поле ключа (переживает перерисовку)
+        self._key_status: tuple[str, str] | None = None
+        self._checking = False
+        self._entry: tk.Entry | None = None
+        # проверка обновлений прямо в меню: idle → checking → latest / available / error; available → downloading
+        self.upd: dict = {"state": "idle"}
+        self._upd_widgets: dict = {}
+        self._upd_job = None
+        # раскрывающиеся группы («Свои сообщения») — плавно
+        self._group_anim: str | None = None
+        self._group_holders: dict = {}
+        root = ui.root
+        self.font = ("Segoe UI", 10)
+        self.font_bold = ("Segoe UI Semibold", 10)
+        self.font_title = ("Segoe UI Semibold", 12)
+        self.font_small = ("Segoe UI", 9)
+        self.font_section = ("Segoe UI Semibold", 8)
+        self.root = root
+        # масштаб экрана (125%, 150%…): шрифты в пунктах растут, рисованные элементы — тоже растим
+        try:
+            self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        except tk.TclError:
+            self.scale = 1.0
+
+    # --- открыть / закрыть -------------------------------------------------------
+
+    def is_open(self) -> bool:
+        return self.win is not None and bool(self.win.winfo_exists())
+
+    def toggle(self, x: int, y: int) -> None:
+        if self.is_open():
+            self.close()
+        elif time.time() - self.closed_at > 0.35:  # щелчок по значку, который только что закрыл меню
+            self.open(x, y)
+
+    def open(self, x: int, y: int) -> None:
+        self.anchor = (x, y)
+        self.expanded = set()
+        if self.upd.get("state") in ("latest", "error"):
+            self.upd = {"state": "idle"}  # «последняя версия» — пока меню открыто; потом снова «проверено в …»
+        self.fly_page = None
+        self.win = tk.Toplevel(self.root)
+        win = self.win
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=C["border"])
+        self.body = self.main_body = tk.Frame(win, bg=C["bg"])
+        self.body.pack(fill="both", expand=True, padx=1, pady=1)
+        self.render()
+        win.bind("<Escape>", lambda _e: self.close())
+        win.bind("<FocusOut>", lambda _e: win.after(60, self._maybe_close))
+        self._place()
+        win.deiconify()
+        win.lift()
+        self._round_corners(win)
+        win.update_idletasks()
+        try:
+            self.h["force_foreground"](self.h["frame_hwnd"](win))  # Windows неохотно отдаёт фокус окну из трея
+        except Exception:  # noqa: BLE001
+            pass
+        win.focus_force()
+        self._fg_at_open = self.h["foreground"]()
+        win.after(250, self._watch_foreground)
+
+    def close(self) -> None:
+        self._stop_upd_anim()
+        self._close_fly()
+        if self.is_open():
+            self.win.destroy()
+        self.win = None
+        self.closed_at = time.time()
+
+    def _fly_open(self) -> bool:
+        return self.fly is not None and bool(self.fly.winfo_exists())
+
+    def _close_fly(self) -> None:
+        self._remember_typed()
+        if self._capture_key is not None:
+            self._capture_key = None
+            self.ui.hotkey_capturing = False
+            self.ui.apply_hotkeys(announce=False)  # закрыли меню, не дождавшись сочетания — клавиши обратно
+        if self._fly_open():
+            self.fly.destroy()
+        self.fly, self.fly_body, self.fly_page = None, None, None
+        self._entry = None
+
+    def _open_fly(self, page: str) -> None:
+        if not self.is_open():
+            return  # меню уже закрыто (щелчок мимо) — подменю не к чему крепить
+        self._close_fly()
+        self.fly_page = page
+        self.expanded = set()
+        fly = self.fly = tk.Toplevel(self.root)
+        fly.withdraw()
+        fly.overrideredirect(True)
+        fly.attributes("-topmost", True)
+        fly.configure(bg=C["border"])
+        self.fly_body = tk.Frame(fly, bg=C["bg"])
+        self.fly_body.pack(fill="both", expand=True, padx=1, pady=1)
+        fly.bind("<Escape>", lambda _e: self._escape())
+        fly.bind("<KeyPress>", self._on_fly_key)
+        fly.bind("<Enter>", lambda _e: self._cancel_hover())  # мышь дошла до подменю — не закрывать
+        fly.bind("<FocusOut>", lambda _e: fly.after(60, self._maybe_close))
+        self.render()       # на главной подсвечивается открытый пункт
+        self._place()
+        self.render_fly()
+        self._place_fly()
+        fly.deiconify()
+        fly.lift()
+        self._round_corners(fly)
+
+    def _our_windows(self) -> set:
+        hwnds = set()
+        for window in (self.win, self.fly):
+            if window is not None and window.winfo_exists():
+                try:
+                    hwnds.add(self.h["frame_hwnd"](window))
+                except Exception:  # noqa: BLE001
+                    pass
+        return hwnds
+
+    def _watch_foreground(self) -> None:
+        """Перешёл в игру или другое окно — меню закрывается, даже если фокуса у него так и не было."""
+        if not self.is_open():
+            return
+        foreground = self.h["foreground"]()
+        if foreground and foreground != self._fg_at_open and foreground not in self._our_windows():
+            self.close()
+            return
+        self.win.after(200, self._watch_foreground)
+
+    def _maybe_close(self) -> None:
+        # фокус ушёл в другое окно (в игру) — закрываем; если он в подменю — меню остаётся
+        if self.is_open() and self.win.focus_get() is None:
+            self.close()
+
+    def _fly_left(self) -> bool:
+        """Подменю открывается к центру экрана: значок у часов справа — значит, влево."""
+        return self.anchor[0] > self.root.winfo_screenwidth() / 2
+
+    def _place_fly(self) -> None:
+        if not (self._fly_open() and self.is_open()):
+            return
+        fly, win = self.fly, self.win
+        fly.update_idletasks()
+        sw, sh = fly.winfo_screenwidth(), fly.winfo_screenheight()
+        width = min(max(int(WIDTH * self.scale * 0.92), fly.winfo_reqwidth()), sw - 16)
+        height = fly.winfo_reqheight()
+        mx, my, mw = win.winfo_rootx(), win.winfo_rooty(), win.winfo_width()
+        left = mx - width - 4 if self._fly_left() else mx + mw + 4
+        if left < 8 or left + width > sw - 8:
+            left = mx + mw + 4 if self._fly_left() else mx - width - 4
+        row = self._anchor_rows.get(PARENT.get(self.fly_page, self.fly_page))
+        top = (row.winfo_rooty() - 6) if row is not None and row.winfo_exists() else my
+        top = max(8, min(top, sh - height - 8))
+        fly.geometry(f"{width}x{height}+{left}+{top}")
+
+    def _place(self) -> None:
+        win = self.win
+        win.update_idletasks()
+        height = win.winfo_reqheight()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        x, y = self.anchor
+        # ширина — по самой длинной строке (шрифты на разных компьютерах разной ширины), но не меньше обычной
+        width = min(max(int(WIDTH * self.scale), win.winfo_reqwidth()), sw - 16)
+        left = min(max(8, x - width + 24), sw - width - 8)
+        top = y - height - 12 if y > sh / 2 else y + 12  # над панелью задач, если она снизу
+        top = max(8, min(top, sh - height - 8))
+        win.geometry(f"{width}x{height}+{left}+{top}")
+
+    def _round_corners(self, window) -> None:
+        """Windows 11 — скруглённые углы окна (на Windows 10 просто ничего не делает)."""
+        try:
+            hwnd = self.h["frame_hwnd"](window)
+            preference = ctypes.c_int(2)  # DWMWCP_ROUND
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 33, ctypes.byref(preference),
+                                                       ctypes.sizeof(preference))
+        except Exception:  # noqa: BLE001 — косметика, не мешаем меню открыться
+            pass
+
+    # --- действия ----------------------------------------------------------------
+
+    def _do(self, action: str, close: bool = False) -> None:
+        """Выполнить пункт. Переключатели оставляют меню открытым (можно щёлкнуть несколько)."""
+        if close:
+            self.close()
+        self.ui._handle_event(("tray", action))
+        if not close and self.is_open():
+            self.render()
+            self._place()
+            if self._fly_open():
+                self.render_fly()
+                self._place_fly()
+
+    def _toggle_group(self, name: str) -> None:
+        """Раскрывающийся список внутри подменю («Свои сообщения»): выезжает и прячется плавно."""
+        if name in self.expanded:
+            self._animate_group(name, opening=False)
+            return
+        self.expanded = {name}
+        self._group_anim = name
+        try:
+            self.render_fly()
+        finally:
+            self._group_anim = None
+        self._place_fly()
+        self._animate_group(name, opening=True)
+
+    def _group_box(self, name: str) -> tk.Frame:
+        holder = tk.Frame(self.body, bg=C["bg"])
+        holder.pack(fill="x")
+        inner = tk.Frame(holder, bg=C["bg"])
+        inner.pack(fill="x", side="top")
+        self._group_holders[name] = (holder, inner)
+        if self._group_anim == name:  # сейчас начнёт раскрываться — сначала свёрнут
+            holder.pack_propagate(False)
+            holder.configure(height=1)
+        return inner
+
+    def _animate_group(self, name: str, opening: bool, steps: int = 9) -> None:
+        holder, inner = self._group_holders.get(name, (None, None))
+        if holder is None or not holder.winfo_exists():
+            if not opening:
+                self.expanded = set()
+                self.render_fly()
+                self._place_fly()
+            return
+        holder.update_idletasks()
+        full = max(1, inner.winfo_reqheight())
+        holder.pack_propagate(False)
+
+        def step(i: int) -> None:
+            if not holder.winfo_exists():
+                return
+            eased = 1 - (1 - i / steps) ** 3
+            holder.configure(height=max(1, round(full * (eased if opening else 1 - eased))))
+            self._place_fly()
+            if i < steps:
+                self.root.after(16, lambda: step(i + 1))
+            elif opening:
+                holder.pack_propagate(True)
+            else:
+                self.expanded = set()
+                self.render_fly()
+                self._place_fly()
+
+        step(1)
+
+    # --- раскладка ---------------------------------------------------------------
+
+    def render(self) -> None:
+        self.body = self.main_body
+        for child in self.body.winfo_children():
+            child.destroy()
+        self._page_main()
+        tk.Frame(self.body, bg=C["bg"], height=6).pack(fill="x")
+
+    def render_fly(self) -> None:
+        if not self._fly_open():
+            return
+        self.body = self.fly_body
+        self._remember_typed()
+        self._entry = None
+        try:
+            for child in self.body.winfo_children():
+                child.destroy()
+            {"translator": self._page_translator, "settings": self._page_settings, "hotkeys": self._page_hotkeys,
+             "gemini_key": self._page_gemini_key, "deepl_key": self._page_deepl_key}[self.fly_page]()
+            tk.Frame(self.body, bg=C["bg"], height=6).pack(fill="x")
+        finally:
+            self.body = self.main_body
+
+    def _go(self, page: str) -> None:
+        """Пункт с подменю (щелчок): открыть его сбоку."""
+        self._cancel_hover()
+        if self.is_open() and not (self.fly_page == page and self._fly_open()):
+            self._open_fly(page)
+
+    def _cancel_hover(self) -> None:
+        if self._hover_job is not None:
+            try:
+                self.root.after_cancel(self._hover_job)
+            except tk.TclError:
+                pass
+            self._hover_job = None
+
+    def _hover_open(self, page: str) -> None:
+        """Навёл мышь на «Переводчик ›» / «Ещё настройки ›» — подменю раскрывается само."""
+        self._cancel_hover()
+        if PARENT.get(self.fly_page, self.fly_page) == page and self._fly_open():
+            return  # уже открыто (или открыт ключ из этого подменю)
+        self._hover_job = self.root.after(160, lambda: self._go(page))
+
+    def _hover_away(self) -> None:
+        """Навёл на обычный пункт — открытое подменю закрывается (с задержкой: можно проскочить мимо)."""
+        self._cancel_hover()
+        if self._fly_open() and self.fly_page not in STICKY:
+            self._hover_job = self.root.after(300, self._close_fly_and_redraw)
+
+    def _close_fly_and_redraw(self) -> None:
+        self._hover_job = None
+        if self._fly_open():
+            self._close_fly()
+            if self.is_open():
+                self.render()
+                self._place()
+
+    def _translator_title(self) -> str:
+        cfg, providers = self.ui.config, self.h["providers"]
+        smart = cfg.get("translator_mode") != "strict"
+        primary = (cfg.get("translators") or ["yandex"])[0]
+        current = "умный выбор" if smart else f"только {providers.get(primary, ('?',))[0]}"
+        if str(cfg.get("gemini_key", "")).strip() and cfg.get("use_gemini", True):
+            current = f"Gemini + {current}"
+        return current
+
+    # главная: только то, что нужно каждый день
+    def _page_main(self) -> None:
+        ui = self.ui
+        self._header()
+        self._translation_card()
+        arrow = "‹" if self._fly_left() else "›"
+        away = self._hover_away  # навёл на обычный пункт — подменю закрывается
+        self._anchor_rows["translator"] = self._row(
+            "Переводчик", value=self._translator_title(), chevron=arrow,
+            selected=PARENT.get(self.fly_page, self.fly_page) == "translator",
+            action=lambda: self._go("translator"), on_hover=lambda: self._hover_open("translator"))
+        if getattr(ui, "setup_mode", False):
+            self._row("Закрыть настройку окон", hint=ui.setup_key, star=True,
+                      action=lambda: self._do("setup", close=True), on_hover=away)
+        else:
+            self._row("Настройка окон", hint=ui.setup_key, action=lambda: self._do("setup", close=True),
+                      on_hover=away)
+        self._anchor_rows["hotkeys"] = self._row(
+            "Горячие клавиши", chevron=arrow, selected=self.fly_page == "hotkeys", action=lambda: self._go("hotkeys"),
+            on_hover=lambda: self._hover_open("hotkeys"))
+        self._anchor_rows["settings"] = self._row(
+            "Ещё настройки", chevron=arrow, selected=self.fly_page == "settings", action=lambda: self._go("settings"),
+            on_hover=lambda: self._hover_open("settings"))
+        self._update_row()
+        self._row("Сообщить о проблеме…", action=lambda: self._do("feedback", close=True), on_hover=away)
+        tk.Frame(self.body, bg=C["border"], height=1).pack(fill="x", pady=(6, 0))
+        self._row("Выход", danger=True, action=lambda: self._do("exit", close=True), on_hover=away)
+
+    def _back(self, title: str) -> None:
+        """Заголовок подменю."""
+        tk.Label(self.body, text=title, bg=C["bg"], fg=C["text"], font=self.font_bold, anchor="w").pack(
+            fill="x", padx=14, pady=(10, 6))
+        tk.Frame(self.body, bg=C["border"], height=1).pack(fill="x", pady=(0, 4))
+
+    # переводчик: кто переводит + Gemini
+    def _page_translator(self) -> None:
+        cfg, h = self.ui.config, self.h
+        self._back("Переводчик")
+        smart = cfg.get("translator_mode") != "strict"
+        primary = (cfg.get("translators") or ["yandex"])[0]
+        self._row("Умный выбор", radio=smart, action=lambda: self._do("provider:smart"))
+        for name in h["provider_order"]:
+            needs_key = name == "deepl" and not str(cfg.get("deepl_key", "")).strip()
+            title = f"Только {h['providers'][name][0]}" + (" (нужен ключ…)" if needs_key else "")
+            self._row(title, radio=not smart and primary == name,
+                      action=(lambda: self._page("deepl_key")) if needs_key
+                      else (lambda n=name: self._do(f"provider:{n}")))
+        if str(cfg.get("deepl_key", "")).strip():
+            self._row("Ключ DeepL", chevron="›", muted=True, action=lambda: self._page("deepl_key"))
+        self._section("Нейросеть")
+        gemini_key = bool(str(cfg.get("gemini_key", "")).strip())
+        self._row("Gemini (нейросеть)", switch=gemini_key and cfg.get("use_gemini", True),
+                  hint=None if gemini_key else "нужен ключ",
+                  action=(lambda: self._do("gemini_toggle")) if gemini_key else (lambda: self._page("gemini_key")))
+        self._row("Ключ Gemini", chevron="›", muted=True, action=lambda: self._page("gemini_key"))
+
+    # всё остальное — редкие настройки
+    def _page_settings(self) -> None:
+        cfg, h = self.ui.config, self.h
+        self._back("Ещё настройки")
+        self._section("Что переводить")
+        self._row("Мат — переводить матом", switch=cfg.get("profanity", True),
+                  action=lambda: self._do("toggle_profanity"))
+        self._row("Пояснять игровые сокращения", switch=cfg.get("explain_slang", True),
+                  action=lambda: self._do("toggle_slang_notes"))
+        self._row("Не переводить крики", switch=cfg.get("skip_yells", True), action=lambda: self._do("toggle_yells"))
+        self._row("Сообщения аддонов", switch=cfg.get("translate_addon_messages", False),
+                  action=lambda: self._do("toggle_addons"))
+        own = cfg.get("own_messages", "off")
+        own_titles = dict(h["own_modes"])
+        self._row("Свои сообщения", value=own_titles.get(own, "").split(" — ")[0].lower(), chevron="own",
+                  action=lambda: self._toggle_group("own"))
+        if "own" in self.expanded:
+            box, saved = self._group_box("own"), self.body
+            self.body = box
+            try:
+                for mode, title in h["own_modes"]:
+                    self._row(title, radio=mode == own, indent=22, action=lambda m=mode: self._do(f"own:{m}"))
+            finally:
+                self.body = saved
+        self._section("Ответ и окно")
+        self._row("Ответ сразу в канал", switch=cfg.get("reply_channel_prefix", True),
+                  action=lambda: self._do("toggle_channel_prefix"))
+        self._row("История при наведении мыши", switch=cfg.get("reveal_on_hover", True),
+                  action=lambda: self._do("toggle_reveal_hover"))
+        self._section("Программа")
+        self._row("Обновлять автоматически", switch=cfg.get("auto_update", True),
+                  action=lambda: self._do("toggle_auto_update"))
+        self._row("Запускать вместе с Windows", switch=h["autostart_enabled"](),
+                  action=lambda: self._do("toggle_autostart"))
+        self._row("Анонимная статистика", switch=cfg.get("anonymous_stats", True), hint="без ников и чата",
+                  action=lambda: self._do("toggle_stats"))
+
+    # --- подменю-формы: горячие клавиши, ключи ------------------------------------
+
+    def _page(self, page: str) -> None:
+        """Сменить содержимое открытого подменю (ключ Gemini/DeepL — из «Переводчика»)."""
+        if not self._fly_open():
+            return
+        self._key_status = None
+        self.fly_page = page
+        self.render()
+        self._place()
+        self.render_fly()
+        self._place_fly()
+        if page in ("gemini_key", "deepl_key"):
+            self._focus_fly(self._entry)
+
+    def _focus_fly(self, widget=None) -> None:
+        """Подменю получает клавиатуру (Windows отдаёт её только активному окну)."""
+        if not self._fly_open():
+            return
+        try:
+            self.h["force_foreground"](self.h["frame_hwnd"](self.fly))
+        except Exception:  # noqa: BLE001
+            pass
+        (widget or self.fly).focus_force()
+
+    def _escape(self) -> None:
+        if self._capture_key is not None:
+            self._end_capture(("Нажми на действие, потом нужное сочетание.", C["muted"]))
+        elif self.fly_page in PARENT and self._fly_open():
+            self._page(PARENT[self.fly_page])
+        else:
+            self.close()
+
+    def _remember_typed(self) -> None:
+        if self._entry is not None:
+            try:
+                self._typed[self.fly_page or ""] = self._entry.get()
+            except tk.TclError:
+                pass
+
+    def _back_link(self, parent: str, title: str) -> None:
+        row = tk.Frame(self.body, bg=C["bg"], cursor="hand2")
+        row.pack(fill="x")
+        back = tk.Label(row, text="‹", bg=C["bg"], fg=C["muted"], font=self.font_title)
+        back.pack(side="left", padx=(12, 6), pady=(6, 4))
+        label = tk.Label(row, text=title, bg=C["bg"], fg=C["text"], font=self.font_bold, anchor="w")
+        label.pack(side="left", fill="x", pady=(8, 4))
+        self._bind([row, back, label], C["bg"], C["hover"], lambda: self._page(parent))
+        tk.Frame(self.body, bg=C["border"], height=1).pack(fill="x", pady=(2, 4))
+
+    def _text(self, value: str, color: str | None = None, top: int = 0, small: bool = True) -> tk.Label:
+        label = tk.Label(self.body, text=value, bg=C["bg"], fg=color or C["muted"], justify="left", anchor="w",
+                         font=self.font_small if small else self.font, wraplength=int(292 * self.scale))
+        label.pack(fill="x", padx=14, pady=(top, 0))
+        return label
+
+    def _link(self, value: str, url: str, top: int = 6) -> None:
+        label = tk.Label(self.body, text=value, bg=C["bg"], fg="#a99bff", cursor="hand2", justify="left",
+                         anchor="w", font=(self.font_small[0], self.font_small[1], "underline"),
+                         wraplength=int(292 * self.scale))
+        label.pack(fill="x", padx=14, pady=(top, 0))
+        label.bind("<Button-1>", lambda _e: self.h["open_url"](url))
+
+    def _button(self, parent, text: str, action, primary: bool = True, danger: bool = False) -> tk.Label:
+        base = "#4a2633" if danger else C["accent"] if primary else "#2a2d3d"
+        hover = "#5e3040" if danger else "#8f73ff" if primary else "#363a50"
+        button = tk.Label(parent, text=text, bg=base, fg="#ffffff", font=self.font_bold, cursor="hand2",
+                          padx=12, pady=5)
+        self._bind([button], base, hover, action)
+        return button
+
+    def _key_entry(self, page: str, saved: str) -> tk.Entry:
+        entry = tk.Entry(self.body, font=self.font, bg=C["card"], fg=C["text"], insertbackground=C["text"],
+                         relief="flat", highlightthickness=1, highlightbackground=C["border"],
+                         highlightcolor=C["accent"])
+        entry.insert(0, self._typed.get(page, saved))
+        entry.pack(fill="x", padx=14, pady=(8, 4), ipady=4)
+        entry.bind("<Button-1>", lambda _e: self._focus_fly(entry), add="+")
+        self._entry = entry
+        return entry
+
+    def _status_line(self) -> tk.Label:
+        text, color = self._key_status or ("", C["muted"])
+        label = self._text(text, color)
+        self._status_label = label
+        return label
+
+    def _set_status(self, text: str, color: str) -> None:
+        self._key_status = (text, color)
+        label = getattr(self, "_status_label", None)
+        if label is not None:
+            try:
+                label.configure(text=text, fg=color)
+            except tk.TclError:
+                pass
+        self._place_fly()
+
+    def _page_hotkeys(self) -> None:
+        cfg, h = self.ui.config, self.h
+        self._back("Горячие клавиши")
+        for key, title in h["hotkey_fields"]:
+            if key == "history_hotkey" and not cfg.get(key) and not self._capture_key == key:
+                continue  # у новых этой клавиши нет (прошлые переводы — мышью над чатом)
+            waiting = self._capture_key == key
+            value = "нажми сочетание…" if waiting else (h["hotkey_label"](cfg.get(key, "")) or "нет")
+            self._row(title, value=value, value_color=C["gold"] if waiting else C["accent"],
+                      selected=waiting, action=lambda k=key: self._start_capture(k))
+        text, color = self._capture_msg or ("Нажми на действие, потом нужное сочетание. Клавиши работают, "
+                                            "только пока открыт WoW.", C["faint"])
+        self._text(text, color, top=6)
+        tk.Frame(self.body, bg=C["border"], height=1).pack(fill="x", pady=(8, 0))
+        self._row("Стандартные: Shift+Enter, Ctrl+Enter, F11", muted=True, action=self._reset_hotkeys)
+
+    def _start_capture(self, key: str) -> None:
+        self._capture_key = key
+        self._capture_msg = ("Жми сочетание: например Shift+Enter или F9. Esc — отмена.", C["gold"])
+        self.ui.hotkey_capturing = True
+        self.ui.suspend_hotkeys()  # иначе нажатое сочетание перехватит сама программа
+        self.render_fly()
+        self._place_fly()
+        self._focus_fly()
+
+    def _on_fly_key(self, event) -> str | None:
+        if self.fly_page != "hotkeys" or self._capture_key is None:
+            return None
+        spec, problem = self.h["spec_from_key_event"](event.state, event.keysym, getattr(event, "keycode", None))
+        if problem:
+            self._capture_msg = (problem, C["danger"])
+        elif spec:
+            cfg = self.ui.config
+            taken = [title for key, title in self.h["hotkey_fields"]
+                     if key != self._capture_key and str(cfg.get(key, "")).lower() == spec]
+            if taken:
+                self._capture_msg = (f"{self.h['hotkey_label'](spec)} уже у действия «{taken[0]}» — выбери другое.",
+                                     C["danger"])
+            else:
+                cfg[self._capture_key] = spec
+                self.h["save_config"](cfg)
+                self._end_capture((f"Сохранено: {self.h['hotkey_label'](spec)}", C["green"]))
+                return "break"
+        else:
+            return "break"  # пока зажат только Ctrl/Shift — ждём основную клавишу
+        self.render_fly()
+        self._place_fly()
+        return "break"
+
+    def _end_capture(self, message: tuple[str, str] | None) -> None:
+        self._capture_key = None
+        self._capture_msg = message
+        self.ui.hotkey_capturing = False
+        self.ui.apply_hotkeys(announce=False)
+        if self.is_open():
+            self.render()
+            self._place()
+            self.render_fly()
+            self._place_fly()
+
+    def _reset_hotkeys(self) -> None:
+        cfg = self.ui.config
+        cfg.update(self.h["default_hotkeys"])
+        self.h["save_config"](cfg)
+        self._end_capture(("Вернул клавиши по умолчанию.", C["green"]))
+
+    def _page_gemini_key(self) -> None:
+        cfg = self.ui.config
+        self._back_link("translator", "Ключ Gemini")
+        self._text("Gemini — нейросеть Google: понимает игру, сленг и весь разговор в чате. Нужен свой "
+                   "бесплатный ключ, банковская карта не нужна.", C["text"], top=2)
+        self._text("В России Gemini недоступен — там оставь «Умный выбор».", C["danger"], top=4)
+        self._link("1. Получить ключ в Google AI Studio → «Create API key»", self.h["gemini_key_url"])
+        self._text("2. Вставь ключ сюда:", C["text"], top=6)
+        self._key_entry("gemini_key", str(cfg.get("gemini_key", "")))
+        self._status_line()
+        buttons = tk.Frame(self.body, bg=C["bg"])
+        buttons.pack(fill="x", padx=14, pady=(6, 2))
+        self._check_button = self._button(buttons, "Проверить и включить", self._check_gemini)
+        self._check_button.pack(side="right")
+        if str(cfg.get("gemini_key", "")).strip() and cfg.get("use_gemini", True):
+            self._button(buttons, "Выключить", self._gemini_off, danger=True).pack(side="left")
+        self._text("На бесплатном тарифе Google может использовать тексты запросов для улучшения моделей.",
+                   C["faint"], top=6)
+
+    def _gemini_off(self) -> None:
+        self.ui.set_gemini(False)
+        self._page("translator")
+
+    def _check_gemini(self) -> None:
+        if self._checking or self._entry is None:
+            return
+        key = self._entry.get().strip()
+        if not key:
+            self._set_status("Вставь ключ — без него Gemini не переведёт.", C["danger"])
+            return
+        self._checking = True
+        self._set_status("Проверяю ключ…", C["muted"])
+        box: dict = {}
+        import threading
+        threading.Thread(target=lambda: box.update(result=self.h["check_gemini"](key)), daemon=True).start()
+
+        def wait() -> None:
+            if "result" not in box:
+                self.root.after(200, wait)
+                return
+            self._checking = False
+            ok, detail, kind = box["result"]
+            if ok or kind in ("limit", "busy"):  # ключ рабочий (лимит на сейчас кончился — вернётся сам)
+                self.ui.config["gemini_key"] = key
+                self._typed.pop("gemini_key", None)
+                self.ui.set_gemini(True, detail if ok else "")
+                if self.is_open():
+                    self._page("translator")
+                return
+            self._set_status(self.h["gemini_problems"].get(kind) or f"Не получилось: {detail}", C["danger"])
+
+        self.root.after(200, wait)
+
+    def _page_deepl_key(self) -> None:
+        cfg = self.ui.config
+        self._back_link("translator", "Ключ DeepL")
+        self._text("DeepL переводит только со своим ключом. Бесплатный тариф — 500 000 символов в месяц.",
+                   C["text"], top=2)
+        self._text("В России DeepL заблокирован — там оставь «Умный выбор».", C["danger"], top=4)
+        self._link("1. Подключить бесплатный тариф «DeepL API Free»", self.h["deepl_signup_url"])
+        self._link("2. Открыть «Ключи API» и скопировать ключ", self.h["deepl_keys_url"], top=4)
+        self._text("3. Вставь ключ (заканчивается на «:fx»):", C["text"], top=6)
+        self._key_entry("deepl_key", str(cfg.get("deepl_key", "")))
+        self._status_line()
+        buttons = tk.Frame(self.body, bg=C["bg"])
+        buttons.pack(fill="x", padx=14, pady=(6, 2))
+        self._button(buttons, "Сохранить и включить DeepL", self._save_deepl).pack(side="right")
+
+    def _save_deepl(self) -> None:
+        key = self._entry.get().strip() if self._entry is not None else ""
+        if not key:
+            self._set_status("Вставь ключ — без него DeepL не переведёт.", C["danger"])
+            return
+        self.ui.config["deepl_key"] = key
+        self._typed.pop("deepl_key", None)
+        self.ui._set_translator("deepl")
+        if self.is_open():
+            self._page("translator")
+
+    def _header(self) -> None:
+        head = tk.Frame(self.body, bg=C["bg"])
+        head.pack(fill="x", padx=14, pady=(12, 8))
+        if self._icon is None:
+            try:
+                self._icon = tk.PhotoImage(file=self.h["icon_path"]).subsample(2)  # 64 → 32 px
+            except tk.TclError:
+                self._icon = False
+        if self._icon:
+            tk.Label(head, image=self._icon, bg=C["bg"]).pack(side="left", padx=(0, 10))
+        text = tk.Frame(head, bg=C["bg"])
+        text.pack(side="left", fill="x", expand=True)
+        tk.Label(text, text="Forever Translator", bg=C["bg"], fg=C["text"], font=self.font_title,
+                 anchor="w").pack(fill="x")
+        tk.Label(text, text=f"переводчик чата WoW · версия {self.h['version']}", bg=C["bg"], fg=C["muted"],
+                 font=self.font_small, anchor="w").pack(fill="x")
+
+    def _translation_card(self) -> None:
+        on = self.ui.translation_on
+        card = tk.Frame(self.body, bg=C["card"], cursor="hand2")
+        card.pack(fill="x", padx=10, pady=(0, 6))
+        inner = tk.Frame(card, bg=C["card"])
+        inner.pack(fill="x", padx=12, pady=10)
+        switch = self._switch(inner, on, C["card"], big=True)
+        switch.pack(side="right", padx=(10, 0))  # сначала переключатель — длинный текст его не вытеснит
+        left = tk.Frame(inner, bg=C["card"])
+        left.pack(side="left", fill="x", expand=True)
+        title = tk.Label(left, text="Перевод чата", bg=C["card"], fg=C["text"], font=self.font_bold, anchor="w")
+        title.pack(fill="x")
+        key = self.h["hotkey_label"](self.ui.config.get("toggle_hotkey", "ctrl+shift+p"))
+        status = f"● включён · {key}" if on else f"○ выключен · {key}"
+        sub = tk.Label(left, text=status, bg=C["card"], fg=C["green"] if on else C["muted"], font=self.font_small,
+                       anchor="w")
+        sub.pack(fill="x")
+        widgets = [card, inner, left, title, sub, switch]
+        self._bind(widgets, C["card"], "#272a3d", lambda: self._do("toggle_translation"))
+
+    def _section(self, title: str) -> None:
+        tk.Label(self.body, text=title.upper(), bg=C["bg"], fg=C["faint"], font=self.font_section,
+                 anchor="w").pack(fill="x", padx=14, pady=(8, 2))
+
+    def _switch(self, parent, on: bool, bg: str, big: bool = False) -> tk.Canvas:
+        w, h = (40, 22) if big else (34, 18)
+        w, h = round(w * self.scale), round(h * self.scale)
+        canvas = tk.Canvas(parent, width=w, height=h, bg=bg, highlightthickness=0, bd=0)
+        color = C["accent"] if on else C["off"]
+        r = h / 2
+        canvas.create_oval(0, 0, h, h, fill=color, outline=color)
+        canvas.create_oval(w - h, 0, w, h, fill=color, outline=color)
+        canvas.create_rectangle(r, 0, w - r, h, fill=color, outline=color)
+        k = h - 6
+        kx = w - h + 3 if on else 3
+        canvas.create_oval(kx, 3, kx + k, 3 + k, fill=C["knob"], outline=C["knob"])
+        return canvas
+
+    def _row(self, title: str, *, value: str | None = None, hint: str | None = None, switch: bool | None = None,
+             radio: bool | None = None, chevron: str | None = None, indent: int = 0, danger: bool = False,
+             star: bool = False, muted: bool = False, bold: bool = False, selected: bool = False,
+             value_color: str | None = None, action=None, on_hover=None) -> tk.Frame:
+        base = C["hover"] if selected else C["bg"]
+        row = tk.Frame(self.body, bg=base, cursor="hand2" if action else "")
+        row.pack(fill="x")
+        inner = tk.Frame(row, bg=C["bg"])
+        inner.pack(fill="x", padx=(14 + indent, 14), pady=6)
+        widgets = [row, inner]
+        if radio is not None:
+            k = self.scale
+            dot = tk.Canvas(inner, width=round(16 * k), height=round(16 * k), bg=C["bg"], highlightthickness=0, bd=0)
+            dot.create_oval(2 * k, 2 * k, 14 * k, 14 * k, outline=C["accent"] if radio else C["faint"], width=2 * k)
+            if radio:
+                dot.create_oval(5 * k, 5 * k, 11 * k, 11 * k, fill=C["accent"], outline="")
+            dot.pack(side="left", padx=(0, 8))
+            widgets.append(dot)
+        color = C["gold"] if star else C["muted"] if muted else C["text"]
+        label = tk.Label(inner, text=title, bg=C["bg"], fg=color, font=self.font_bold if star or bold else self.font,
+                         anchor="w")
+        label.pack(side="left")
+        widgets.append(label)
+        if switch is not None:
+            sw = self._switch(inner, bool(switch), C["bg"])
+            sw.pack(side="right")
+            widgets.append(sw)
+        if chevron is not None:
+            arrow = tk.Label(inner, text="▾" if chevron in self.expanded else chevron if chevron in "‹›" else "›",
+                             bg=C["bg"], fg=C["muted"],
+                             font=self.font_bold)
+            arrow.pack(side="right", padx=(6, 0))
+            widgets.append(arrow)
+        if value:
+            val = tk.Label(inner, text=value, bg=C["bg"],
+                           fg=value_color or (C["accent"] if chevron else C["muted"]),
+                           font=self.font_bold if value_color else self.font_small)
+            val.pack(side="right")
+            widgets.append(val)
+        if hint:
+            hint_label = tk.Label(inner, text=hint, bg=C["bg"], fg=C["faint"], font=self.font_small)
+            hint_label.pack(side="right", padx=(6, 8 if switch is not None else 0))
+            widgets.append(hint_label)
+        if selected:
+            for w in widgets:
+                try:
+                    w.configure(bg=base)
+                except tk.TclError:
+                    pass
+        if action:
+            hover = "#3a2026" if danger else C["hover"]
+            self._bind(widgets, base, hover, action, danger_label=label if danger else None)
+        if on_hover is not None:
+            for w in widgets:
+                w.bind("<Enter>", lambda _e: on_hover(), add="+")
+        return row
+
+    # --- обновления прямо в меню: без отдельных окон, с анимацией ---------------------
+
+    UPD_TINT = {"latest": "#123222", "available": "#241f3d", "error": "#33181e"}
+
+    def _stop_upd_anim(self) -> None:
+        if self._upd_job is not None:
+            try:
+                self.root.after_cancel(self._upd_job)
+            except tk.TclError:
+                pass
+            self._upd_job = None
+
+    def _upd_after(self, ms: int, fn) -> None:
+        self._stop_upd_anim()
+        self._upd_job = self.root.after(ms, fn)
+
+    def _checked_text(self) -> str:
+        checked = self.h.get("last_update_check", lambda: 0.0)()
+        return time.strftime("проверено в %H:%M", time.localtime(checked)) if checked else "ещё не проверялось"
+
+    def _update_row(self) -> None:
+        self._stop_upd_anim()
+        st = self.upd
+        if st["state"] == "idle" and self.ui.tray is not None and getattr(self.ui.tray, "update_label", None):
+            version = self.h.get("update_available", lambda: None)()
+            if version:  # автопроверка уже нашла новую версию
+                st = self.upd = {"state": "available", "version": version, "size": ""}
+        state = st["state"]
+        tint = self.UPD_TINT.get(state)
+        bg = tint if tint and not st.get("fresh") else C["bg"]
+        clickable = state in ("idle", "latest", "error", "available")
+        row = tk.Frame(self.body, bg=bg, cursor="hand2" if clickable else "")
+        row.pack(fill="x")
+        inner = tk.Frame(row, bg=bg)
+        inner.pack(fill="x", padx=14, pady=6)
+        size = round(18 * self.scale)
+        icon = tk.Canvas(inner, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
+        icon.pack(side="left", padx=(0, 8))
+        titles = {"idle": "Проверить обновления", "checking": "Проверяю обновления…",
+                  "latest": f"Последняя версия · {self.h['version']}",
+                  "available": f"Доступна версия {st.get('version', '')}",
+                  "downloading": "Скачиваю обновление…", "error": "Не удалось проверить"}
+        colors = {"latest": C["green"], "available": C["gold"], "error": C["danger"], "checking": C["muted"],
+                  "downloading": C["muted"]}
+        title = tk.Label(inner, text=titles[state], bg=bg, fg=colors.get(state, C["text"]), anchor="w",
+                         font=self.font_bold if state in ("latest", "available") else self.font)
+        title.pack(side="left")
+        widgets = [row, inner, icon, title]
+        hint, pill = None, None
+        if state == "available":
+            pill = tk.Label(inner, text="Обновить", bg=C["accent"], fg="#ffffff", font=self.font_bold,
+                            padx=10, pady=1, cursor="hand2")
+            pill.pack(side="right")
+            pill.bind("<Button-1>", lambda _e: self._install_inline())
+        else:
+            text = {"idle": self._checked_text(), "latest": "проверено только что", "error": "повторить",
+                    "downloading": st.get("size", "")}.get(state, "")
+            if text:
+                hint = tk.Label(inner, text=text, bg=bg, fg=C["muted"] if state == "error" else C["faint"],
+                                font=self.font_small)
+                hint.pack(side="right")
+                widgets.append(hint)
+        self._upd_widgets = {"row": row, "inner": inner, "icon": icon, "title": title, "hint": hint,
+                             "pill": pill, "state": state}
+        if clickable:
+            action = self._install_inline if state == "available" else self._start_update_check
+            self._bind(widgets, tint or C["bg"], C["hover"], action)
+        for w in widgets + ([pill] if pill else []):
+            w.bind("<Enter>", lambda _e: self._hover_away(), add="+")
+        if state in ("checking", "downloading"):
+            self._spin(90)
+        elif st.get("fresh"):
+            st["fresh"] = False
+            self._reveal(state, tint)
+        else:
+            self._draw_upd_icon(state, 1.0)
+            if pill is not None:
+                self._pulse(0)
+
+    def _paint_upd_bg(self, color: str) -> None:
+        for key in ("row", "inner", "icon", "title", "hint"):
+            w = self._upd_widgets.get(key)
+            if w is not None and w.winfo_exists():
+                w.configure(bg=color)
+
+    @staticmethod
+    def _blend(a: str, b: str, t: float) -> str:
+        ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+        cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+
+    def _draw_upd_icon(self, state: str, t: float = 1.0, angle: float = 90) -> None:
+        c = self._upd_widgets.get("icon")
+        if c is None or not c.winfo_exists():
+            return
+        c.delete("all")
+        s, k = int(c["width"]), self.scale
+        cx = cy = s / 2
+        p = 2 * k
+        if state in ("checking", "downloading"):
+            c.create_oval(p, p, s - p, s - p, outline=C["off"], width=2 * k)
+            c.create_arc(p, p, s - p, s - p, start=angle, extent=110, style="arc", outline=C["accent"], width=2 * k)
+        elif state in ("latest", "available", "error"):
+            fill = {"latest": C["green"], "available": C["accent"], "error": C["danger"]}[state]
+            r = (s / 2 - 1) * (0.55 + 0.45 * min(1.0, t * 1.6))  # круг «вырастает», потом рисуется знак
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=fill, outline="")
+            mark = max(0.0, min(1.0, (t - 0.35) / 0.65))
+            if mark <= 0:
+                return
+            if state == "latest":  # галочка штрихом: короткий отрезок, потом длинный
+                pts = [(0.28 * s, 0.52 * s), (0.44 * s, 0.68 * s), (0.74 * s, 0.35 * s)]
+                l1, l2 = math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2])
+                done = (l1 + l2) * mark
+                line = [pts[0]]
+                if done <= l1:
+                    f = done / l1
+                    line.append((pts[0][0] + (pts[1][0] - pts[0][0]) * f, pts[0][1] + (pts[1][1] - pts[0][1]) * f))
+                else:
+                    f = (done - l1) / l2
+                    line += [pts[1], (pts[1][0] + (pts[2][0] - pts[1][0]) * f, pts[1][1] + (pts[2][1] - pts[1][1]) * f)]
+                c.create_line(*[v for pt in line for v in pt], fill="#ffffff", width=2.2 * k, capstyle="round",
+                              joinstyle="round")
+            elif state == "available":  # стрелка вниз
+                top, bottom = 0.27 * s, 0.27 * s + 0.44 * s * mark
+                c.create_line(cx, top, cx, bottom, fill="#ffffff", width=2 * k, capstyle="round")
+                if mark >= 1:
+                    c.create_line(0.33 * s, 0.52 * s, cx, 0.71 * s, 0.67 * s, 0.52 * s, fill="#ffffff", width=2 * k,
+                                  capstyle="round", joinstyle="round")
+            else:  # «!»
+                c.create_line(cx, 0.26 * s, cx, 0.26 * s + 0.32 * s * mark, fill="#ffffff", width=2.2 * k,
+                              capstyle="round")
+                if mark >= 1:
+                    c.create_oval(cx - 1.4 * k, 0.72 * s - 1.4 * k, cx + 1.4 * k, 0.72 * s + 1.4 * k, fill="#ffffff",
+                                  outline="")
+        else:  # idle — круговая стрелка «обновить»
+            c.create_arc(p, p, s - p, s - p, start=70, extent=290, style="arc", outline=C["muted"], width=1.8 * k)
+            a = math.radians(70)
+            r = s / 2 - p
+            x, y = cx + r * math.cos(a), cy - r * math.sin(a)
+            c.create_polygon(x - 3.2 * k, y - 3.2 * k, x + 2.6 * k, y - 0.2 * k, x - 2.4 * k, y + 3.4 * k,
+                             fill=C["muted"], outline="")
+
+    def _spin(self, angle: float) -> None:
+        if self._upd_widgets.get("state") not in ("checking", "downloading"):
+            return
+        self._draw_upd_icon(self._upd_widgets["state"], angle=angle)
+        self._upd_after(28, lambda: self._spin((angle - 14) % 360))
+
+    def _reveal(self, state: str, tint: str | None, frames: int = 18) -> None:
+        def step(i: int) -> None:
+            t = i / frames
+            eased = 1 - (1 - t) ** 3
+            self._draw_upd_icon(state, eased)
+            if tint:  # подсветка строки: вспыхивает и чуть успокаивается
+                glow = min(1.0, t * 2.2)
+                self._paint_upd_bg(self._blend(C["bg"], tint, glow))
+            if i < frames:
+                self._upd_after(22, lambda: step(i + 1))
+            elif self._upd_widgets.get("pill") is not None:
+                self._pulse(0)
+
+        step(1)
+
+    def _pulse(self, phase: float) -> None:
+        pill = self._upd_widgets.get("pill")
+        if pill is None or not pill.winfo_exists():
+            return
+        t = (math.sin(phase) + 1) / 2
+        pill.configure(bg=self._blend(C["accent"], "#a08bff", t * 0.7))
+        self._upd_after(50, lambda: self._pulse(phase + 0.18))
+
+    def _start_update_check(self) -> None:
+        self.upd = {"state": "checking", "started": time.time()}
+        self._rerender_main()
+        try:
+            self.h["check_updates_inline"](self._on_update_result)
+        except Exception:  # noqa: BLE001
+            self._on_update_result("error", "проверка не запустилась")
+
+    def _install_inline(self) -> None:
+        size = self.upd.get("size", "")
+        self.upd = {"state": "downloading", "size": size, "started": time.time()}
+        self._rerender_main()
+        try:
+            self.h["install_update_inline"](self._on_update_result)
+        except Exception:  # noqa: BLE001
+            self._on_update_result("error", "обновление не запустилось")
+
+    def _on_update_result(self, kind: str, *info) -> None:
+        """Итог проверки (из основной программы). Крутилка видна хотя бы полсекунды — не мелькает."""
+        started = self.upd.get("started", 0.0)
+        wait = max(0, int((0.6 - (time.time() - started)) * 1000))
+        if kind == "latest":
+            new = {"state": "latest", "fresh": True}
+        elif kind == "available":
+            new = {"state": "available", "version": info[0] if info else "", "size": info[1] if len(info) > 1 else "",
+                   "fresh": True}
+        else:
+            new = {"state": "error", "text": info[0] if info else "", "fresh": True}
+
+        def apply() -> None:
+            self.upd = new
+            if self.is_open():
+                self._rerender_main()
+
+        self.root.after(wait, apply)
+
+    def _rerender_main(self) -> None:
+        if not self.is_open():
+            return
+        self.render()
+        self._place()
+        if self._fly_open():
+            self._place_fly()
+
+    def _bind(self, widgets, normal: str, hover: str, action, danger_label=None) -> None:
+        def paint(color, fg=None):
+            for w in widgets:
+                try:
+                    w.configure(bg=color)
+                except tk.TclError:
+                    pass
+            if danger_label is not None:
+                danger_label.configure(fg=fg or C["text"])
+
+        for w in widgets:
+            w.bind("<Enter>", lambda _e: paint(hover, C["danger"]))
+            w.bind("<Leave>", lambda _e: paint(normal))
+            w.bind("<Button-1>", lambda _e: action())

@@ -1,0 +1,23 @@
+# сборка
+__pycache__/
+*.pyc
+/build/
+/dist/
+translator/build/
+translator/dist/
+
+# личные файлы программы: настройки с ключами, журналы, снимки экрана
+translator/config.json
+translator/*.log
+translator/*.log.old
+translator/last_capture.png
+translator/last_ocr.txt
+translator/selftest.txt
+
+# публикация на сервер обновлений и стенды на настоящих снимках чата — только у автора
+publish.ps1
+feedback.ps1
+server/
+tools/publish_modules.py
+tools/bench/
+Запустить переводчик.bat
