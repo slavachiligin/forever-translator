@@ -61,7 +61,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.49"
+APP_VERSION = "1.5.50"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -1143,6 +1143,8 @@ class Engine:
         log_activity(f"предупреждение: {text}")
         self.events.put(("gemini_status", text))
 
+    menu_open = False
+
     def pause(self) -> None:
         self.paused = True
 
@@ -1424,7 +1426,9 @@ class Engine:
             # снимки делаются реже, но игра не тормозит.
             time.sleep(max(float(self.config["ocr_interval"]), read_cost * 1.5))
             region = parse_geometry(self.config.get("chat_region", ""))
-            if self.paused or self.user_paused or not region:
+            if self.paused or self.user_paused or self.menu_open or not region:
+                # меню у часов открыто — ты в нём, а не в чате; распознавание (≈0,4 с работы) отнимало бы
+                # процессор у анимации меню. Пришедшее за это время покажем после закрытия как новое.
                 self._resume_grace = 3
                 continue
             if self.config["hide_when_not_in_game"] and not game_is_active():
@@ -2862,6 +2866,8 @@ class BaseUI:
                     "providers": core.PROVIDERS, "provider_order": core.DEFAULT_PROVIDER_ORDER,
                     "frame_hwnd": frame_hwnd, "icon_path": resource_path("icon_64.png"), "version": APP_VERSION,
                     "last_update_check": lambda: self.updater.last_checked,
+                    "menu_state": lambda on: setattr(self.engine, "menu_open", on),
+                    "log": log_activity,
                     "check_updates_inline": self.check_updates_inline,
                     "install_update_inline": self.install_update_inline,
                     "update_available": lambda: (self.updater.available or {}).get("version"),

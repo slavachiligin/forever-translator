@@ -500,9 +500,19 @@ def normalize(text: str) -> str:
     return _NORMALIZE_RE.sub(" ", text.lower()).strip()
 
 
+_STRAY_ACCENTS = str.maketrans("ÉÈÊËÁÀÂÄÍÌÎÏÓÒÔÖÚÙÛÜéèêëáàâäíìîïóòôöúùûü",
+                                "EEEEAAAAIIIIOOOOUUUUeeeeaaaaiiiioooouuuu")
+
+
 def glossary_lookup(text: str) -> tuple[str | None, str] | None:
-    """«gg», «"need roll*"» (кавычки и звёздочка поправки не мешают)."""
-    return GLOSSARY.get(normalize(text)) or GLOSSARY.get(normalize(text.strip(" \"'*«»`")))
+    """«gg», «"need roll*"» (кавычки и звёздочка поправки не мешают). «RÉady» — распознавание
+    приделало букве ударение (и Яндекс решил, что это французский): ищем и без ударений."""
+    found = GLOSSARY.get(normalize(text)) or GLOSSARY.get(normalize(text.strip(" \"'*«»`")))
+    if found is None and len(text) <= 24:
+        plain = text.translate(_STRAY_ACCENTS)
+        if plain != text:
+            found = GLOSSARY.get(normalize(plain)) or GLOSSARY.get(normalize(plain.strip(" \"'*«»`")))
+    return found
 
 
 _LETTER_RE = re.compile(r"[^\W\d_]")

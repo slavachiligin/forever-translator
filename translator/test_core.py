@@ -1225,3 +1225,9 @@ class MixedCapsTest(unittest.TestCase):
         self.assertEqual(core.fix_mixed_scripts("ёлка"), "ёлка")
         self.assertEqual(core.fix_mixed_scripts("TOTEмS"), "TOTEMS")
         self.assertEqual(core.fix_mixed_scripts("Tall inc"), "Tall inc")
+
+
+class StrayAccentTest(unittest.TestCase):
+    def test_ready_with_ocr_accent(self):
+        self.assertEqual(core.glossary_lookup("RÉady"), ("en", "готов"))
+        self.assertIsNone(core.glossary_lookup("café"))

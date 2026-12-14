@@ -107,12 +107,14 @@ class TrayMenu:
             pass
         win.focus_force()
         self._precise_timer(True)
+        self.h.get("menu_state", lambda on: None)(True)
         self._fg_at_open = self.h["foreground"]()
         win.after(250, self._watch_foreground)
 
     def close(self) -> None:
         self._stop_upd_anim()
         self._precise_timer(False)
+        self.h.get("menu_state", lambda on: None)(False)
         self._close_fly()
         if self.is_open():
             self.win.destroy()
@@ -263,9 +265,12 @@ class TrayMenu:
             except tk.TclError:
                 pass
         start = time.perf_counter()
+        stamps: list[float] = []
 
         def tick() -> None:
-            t = min(1.0, (time.perf_counter() - start) / duration)
+            now = time.perf_counter()
+            stamps.append(now)
+            t = min(1.0, (now - start) / duration)
             try:
                 frame(t)
             except tk.TclError:
@@ -275,6 +280,10 @@ class TrayMenu:
                 jobs[key] = self.root.after(8, tick)
             else:
                 jobs[key] = None
+                worst = max((b - a for a, b in zip(stamps, stamps[1:])), default=0.0) * 1000
+                if worst > 40:  # заметный рывок — пишем в журнал, чтобы было видно на реальном компьютере
+                    self.h.get("log", lambda *_: None)(
+                        f"анимация меню ({key}): {len(stamps)} кадров, худший интервал {worst:.0f} мс")
                 if done:
                     done()
 
