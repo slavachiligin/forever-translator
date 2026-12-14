@@ -37,7 +37,7 @@ datas += [(f'{_MODELS}/{name}', 'models') for name in (
     'PP-OCRv6_det_small.onnx', 'cyrillic_PP-OCRv5_rec_mobile.onnx', 'PP-OCRv6_rec_small.onnx',
     'selftest_chat.npz', 'README.txt')]
 binaries = []
-hiddenimports = ['ocr', 'strong_ocr', 'traymenu', 'gemini']
+hiddenimports = ['ocr', 'strong_ocr', 'traymenu', 'gemini', 'clipimage', 'tkinter.filedialog']
 tmp_ret = collect_all('winrt')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

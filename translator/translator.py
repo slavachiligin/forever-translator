@@ -47,6 +47,7 @@ import installkit  # noqa: E402
 import updsign  # noqa: E402
 import gemini  # noqa: E402
 import slang  # noqa: E402
+import clipimage  # noqa: E402
 import traymenu  # noqa: E402
 import wowslang  # noqa: E402
 
@@ -61,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.55"
+APP_VERSION = "1.5.56"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -2518,6 +2519,12 @@ FEEDBACK_KEY = "ft-feedback-v1"
 # Что прикладывать, если стоит галочка, и сколько байт с конца файла брать.
 FEEDBACK_FILES = [("activity.log", 200_000), ("translator.log", 200_000), ("last_ocr.txt", 50_000),
                   ("config.json", 50_000), ("last_capture.png", 1_500_000)]
+# Свои файлы и скриншоты к отчёту (кнопка «Прикрепить файл…» и Ctrl+V). Те же пределы проверяет сервер.
+FEEDBACK_MAX_FILES = 5
+FEEDBACK_MAX_FILE = 5 * 1024 * 1024
+FEEDBACK_MAX_TOTAL = 10 * 1024 * 1024
+FEEDBACK_FILE_TYPES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".mp4", ".webm",
+                       ".txt", ".log", ".json", ".csv")
 
 
 def _read_tail(path: str, limit: int) -> bytes:
@@ -2535,7 +2542,8 @@ def redact_keys(data: bytes) -> bytes:
     return _KEY_FIELDS_RE.sub(lambda m: m.group(1) + (b"***" if m.end(1) != m.start(2) else b"") + m.group(2), data)
 
 
-def build_feedback(config: dict, text: str, contact: str, attach: bool) -> dict:
+def build_feedback(config: dict, text: str, contact: str, attach: bool,
+                   files: list[tuple[str, bytes]] | tuple = ()) -> dict:
     system = {
         "windows": platform.platform(),
         "exe": FROZEN,
@@ -2567,16 +2575,18 @@ def build_feedback(config: dict, text: str, contact: str, attach: bool) -> dict:
             except OSError:
                 pass
     return {"app_version": APP_VERSION, "text": text, "contact": contact, "system": system,
-            "attachments": attachments}
+            "attachments": attachments,
+            "files": [{"name": name, "data": base64.b64encode(data).decode("ascii")} for name, data in files]}
 
 
 def send_feedback_async(config: dict, events: queue.Queue, payload: dict) -> None:
     def work() -> None:
         try:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            timeout = min(300.0, max(30.0, len(body) / 50_000))  # большие скриншоты на медленном интернете
             status, answer = core.http_post(config.get("feedback_url", DEFAULT_CONFIG["feedback_url"]), body,
                                             {"Content-Type": "application/json; charset=utf-8",
-                                             "X-FT-Key": FEEDBACK_KEY})
+                                             "X-FT-Key": FEEDBACK_KEY}, timeout=timeout)
             data = json.loads(answer.decode("utf-8") or "{}")
             if status == 200 and data.get("ok"):
                 events.put(("feedback_result", True, data.get("id", "")))
@@ -2603,7 +2613,17 @@ class FeedbackDialog:
                  font=font, anchor="w").pack(fill="x")
         self.text = tk.Text(self.win, width=58, height=8, wrap="word", font=font, bg=c["panel"], fg=c["fg"],
                             insertbackground=c["fg"], relief="flat", padx=6, pady=4)
-        self.text.pack(fill="x", pady=(4, 8))
+        self.text.pack(fill="x", pady=(4, 6))
+        self.files: list[dict] = []  # свои вложения: {"name", "data", "thumb"}
+        self.image_count = 0
+        self.tools = tk.Frame(self.win, bg=c["bg"])
+        self.tools.pack(fill="x", pady=(0, 8))
+        tk.Label(self.tools, text="Скриншот можно вставить прямо сюда — Ctrl+V", bg=c["bg"], fg=c["muted"],
+                 font=small).pack(side="left")
+        tk.Button(self.tools, text="Прикрепить файл…", command=self.pick_files, relief="flat", bg="#2a2d3d",
+                  fg=c["fg"], activebackground="#363a50", activeforeground=c["fg"], font=small, padx=10,
+                  cursor="hand2").pack(side="right")
+        self.files_box = tk.Frame(self.win, bg=c["bg"])  # показывается, когда есть вложения
         row = tk.Frame(self.win, bg=c["bg"])
         row.pack(fill="x")
         tk.Label(row, text="Как с тобой связаться (необязательно):", bg=c["bg"], fg=c["muted"],
@@ -2627,9 +2647,137 @@ class FeedbackDialog:
         self.send_button = tk.Button(bottom, text="Отправить", command=self.send, relief="flat", bg="#7c5cff",
                                      fg=c["fg"], font=font, padx=10)
         self.send_button.pack(side="right", padx=6)
+        for widget in (self.win, self.text, self.contact):
+            widget.bind("<Control-KeyPress>", self._on_ctrl_key)
         self.win.update_idletasks()
         force_foreground(frame_hwnd(self.win))
         self.text.focus_force()
+
+    # --- вложения ------------------------------------------------------------
+
+    def _say(self, text: str, error: bool = False) -> None:
+        self.status.configure(text=text, fg=COLORS["error"] if error else COLORS["muted"])
+
+    def _on_ctrl_key(self, event):
+        """Ctrl+V/C/X/A по коду клавиши — работают и в русской раскладке (у Tk там другие символы клавиш)."""
+        widget = event.widget
+        if event.keycode == 86:
+            return self.on_paste(widget)
+        if not isinstance(widget, (tk.Text, tk.Entry)):
+            return None
+        if event.keycode in (67, 88):
+            widget.event_generate("<<Copy>>" if event.keycode == 67 else "<<Cut>>")
+            return "break"
+        if event.keycode == 65:
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end-1c")
+            else:
+                widget.select_range(0, "end")
+            return "break"
+        return None
+
+    def on_paste(self, widget=None) -> str:
+        try:
+            kind, value = clipimage.read_clipboard(FEEDBACK_MAX_FILE)
+        except Exception as exc:
+            log_error(f"вставка из буфера обмена: {exc!r}")
+            self._say(f"Не получилось взять картинку из буфера: {exc}", error=True)
+            return "break"
+        if kind == "image":
+            self.image_count += 1
+            self.add_file(f"скриншот-{self.image_count}.png", value)
+        elif kind == "files":
+            for path in value:
+                self.add_path(path)
+        elif isinstance(widget, (tk.Text, tk.Entry)):
+            widget.event_generate("<<Paste>>")  # обычный текст
+        return "break"
+
+    def pick_files(self) -> None:
+        from tkinter import filedialog
+        types = " ".join("*" + ext for ext in FEEDBACK_FILE_TYPES)
+        paths = filedialog.askopenfilenames(parent=self.win, title="Прикрепить файлы к отчёту",
+                                            filetypes=[("Скриншоты, видео и текст", types), ("Все файлы", "*.*")])
+        for path in paths or ():
+            self.add_path(path)
+        self.text.focus_set()
+
+    def add_path(self, path: str) -> None:
+        name = os.path.basename(path)
+        if os.path.isdir(path):
+            self._say(f"«{name}» — это папка. Прикрепи файлы из неё.", error=True)
+            return
+        if not name.lower().endswith(FEEDBACK_FILE_TYPES):
+            self._say(f"«{name}»: можно прикреплять скриншоты, видео и текстовые файлы "
+                      f"({', '.join(ext[1:] for ext in FEEDBACK_FILE_TYPES)}).", error=True)
+            return
+        try:
+            if os.path.getsize(path) > FEEDBACK_MAX_FILE:
+                self._say(f"«{name}» больше {FEEDBACK_MAX_FILE // 1048576} МБ — такой файл не отправить.", error=True)
+                return
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            self._say(f"Не открылся «{name}»: {exc.strerror or exc}", error=True)
+            return
+        self.add_file(name, data)
+
+    def add_file(self, name: str, data: bytes) -> None:
+        if len(self.files) >= FEEDBACK_MAX_FILES:
+            self._say(f"Можно приложить не больше {FEEDBACK_MAX_FILES} файлов.", error=True)
+            return
+        if len(data) > FEEDBACK_MAX_FILE:
+            self._say(f"«{name}» больше {FEEDBACK_MAX_FILE // 1048576} МБ — такой файл не отправить.", error=True)
+            return
+        if sum(len(f["data"]) for f in self.files) + len(data) > FEEDBACK_MAX_TOTAL:
+            self._say(f"Вместе вложения больше {FEEDBACK_MAX_TOTAL // 1048576} МБ — убери что-нибудь.", error=True)
+            return
+        stem, dot, ext = name.rpartition(".")
+        taken = {f["name"] for f in self.files}
+        number = 2
+        while name in taken:
+            name = f"{stem or ext} ({number}){dot}{ext if stem else ''}"
+            number += 1
+        self.files.append({"name": name, "data": data, "thumb": self._thumbnail(name, data)})
+        self._render_files()
+        self._say(f"Прикреплено: {name}")
+
+    def _thumbnail(self, name: str, data: bytes):
+        if not name.lower().endswith((".png", ".gif")):
+            return None  # JPEG и прочее Tk показать не умеет — будет просто строка с именем
+        try:
+            full = tk.PhotoImage(master=self.win, data=base64.b64encode(data).decode("ascii"))
+            factor = max(1, -(-full.height() // 34), -(-full.width() // 90))
+            return full.subsample(factor) if factor > 1 else full
+        except tk.TclError:
+            return None
+
+    def remove_file(self, index: int) -> None:
+        if 0 <= index < len(self.files):
+            removed = self.files.pop(index)
+            self._render_files()
+            self._say(f"Убрано: {removed['name']}")
+
+    def _render_files(self) -> None:
+        c = COLORS
+        for child in self.files_box.winfo_children():
+            child.destroy()
+        if not self.files:
+            self.files_box.pack_forget()
+            return
+        for index, item in enumerate(self.files):
+            chip = tk.Frame(self.files_box, bg=c["panel"], padx=6, pady=4)
+            chip.pack(fill="x", pady=(0, 4))
+            if item["thumb"] is not None:
+                tk.Label(chip, image=item["thumb"], bg=c["panel"]).pack(side="left", padx=(0, 8))
+            size = len(item["data"])
+            size_text = f"{size / 1048576:.1f} МБ".replace(".", ",") if size >= 1048576 else f"{max(1, size // 1024)} КБ"
+            tk.Label(chip, text=f"{item['name']}  ·  {size_text}", bg=c["panel"], fg=c["fg"],
+                     font=("Segoe UI", 9), anchor="w").pack(side="left", fill="x", expand=True)
+            tk.Button(chip, text="✕", command=lambda i=index: self.remove_file(i), relief="flat", bg=c["panel"],
+                      fg=c["muted"], activebackground="#3a2030", activeforeground="#ff8a8a",
+                      font=("Segoe UI", 9), padx=6, bd=0, cursor="hand2").pack(side="right")
+        self.files_box.pack(fill="x", after=self.tools, pady=(0, 6))
 
     def send(self) -> None:
         text = self.text.get("1.0", "end").strip()
@@ -2638,7 +2786,12 @@ class FeedbackDialog:
             return
         self.send_button.configure(state="disabled")
         self.status.configure(text="Отправляю…", fg=COLORS["lang"])
-        payload = build_feedback(self.ui.config, text, self.contact.get().strip(), self.attach.get())
+        payload = build_feedback(self.ui.config, text, self.contact.get().strip(), self.attach.get(),
+                                 files=[(item["name"], item["data"]) for item in self.files])
+        if self.files:
+            total = sum(len(item["data"]) for item in self.files)
+            self.status.configure(text=f"Отправляю… вложения {total / 1048576:.1f} МБ".replace(".", ","),
+                                  fg=COLORS["lang"])
         send_feedback_async(self.ui.config, self.ui.events, payload)
 
     def on_result(self, ok: bool, detail: str) -> None:

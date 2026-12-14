@@ -1465,6 +1465,20 @@ _VERBS = ["шепчет", "говорит", "кричит", "whispers", "says", 
 _VERB_HEADER_RE = re.compile(r"^(\[[^\]]{1,40}\])\s+([^\s:\[\]]{3,12})((?:\s+[^\s:\[\]]{1,4})?\s?:\s)")
 
 
+def _looks_like_yell(word: str) -> bool:
+    """Сильно искажённое «кричит» на месте глагола: «крт», «RpuT», «кpит». Тонкие «и» и «ч» мелкий шрифт
+    теряет, а «к» распознаётся как K/k/R. Обычная проверка (одна ошибка) такое не ловит; здесь —
+    только последнее слово заголовка: «к…т», 3–7 букв и ближе к «кричит», чем к «говорит» и «шепчет»."""
+    if not 3 <= len(word) <= 7:
+        return False
+    seen = (("к" + word[1:]) if word[:1] in "KkRК" else word).lower()
+    seen = seen.replace("bı", "ы").replace("bi", "ы").translate(_LOOKALIKES)
+    if not (seen.startswith("к") and seen.endswith("т")):
+        return False
+    yell = _edit_distance(seen, "кричит")
+    return yell <= 3 and yell < _edit_distance(seen, "говорит") and yell < _edit_distance(seen, "шепчет")
+
+
 def _repair_verb(text: str) -> str:
     """«[Arvel] wenчet: …» → «[Arvel] шепчет: …» — по глаголу программа узнаёт шёпот (ответ /r)."""
     match = _VERB_HEADER_RE.match(text)
@@ -1474,6 +1488,8 @@ def _repair_verb(text: str) -> str:
     for verb in _VERBS:
         if seen != verb and _fuzzy_equal(seen, verb):
             return f"{match.group(1)} {verb}{match.group(3)}{text[match.end():]}"
+    if seen not in _VERBS and _looks_like_yell(match.group(2)):
+        return f"{match.group(1)} кричит{match.group(3)}{text[match.end():]}"
     return text
 
 
@@ -1502,8 +1518,11 @@ def is_whisper_header(header: str) -> bool:
 def is_yell_header(header: str) -> bool:
     """Заголовок крика, в том числе с ошибками распознавания («крИчит», «кpичит» с латинской p)."""
     _time, head = split_timestamp(header)
-    rest = _NAME_GROUP_RE.sub(" ", head).lower()  # имя в [скобках] не смотрим — только глагол
-    return any(_fuzzy_equal(word, verb) for word in re.findall(r"[^\W\d_]+", rest) for verb in _YELL_VERBS)
+    rest = _NAME_GROUP_RE.sub(" ", head)  # имя в [скобках] не смотрим — только глагол
+    words = re.findall(r"[^\W\d_]+", rest)
+    if words and _looks_like_yell(words[-1]):
+        return True
+    return any(_fuzzy_equal(word.lower(), verb) for word in words for verb in _YELL_VERBS)
 
 
 def is_addon_header(header: str) -> bool:

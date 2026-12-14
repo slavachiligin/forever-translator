@@ -822,18 +822,20 @@ class YellsTest(unittest.TestCase):
 
     def test_yell_header(self):
         for header in ("[Colonizer Hyld] кричит", "[Disenchanto Tris] крИчит", "[Kush Bane] кpичит",
-                       "17:18:44 [Pablo] кричит", "[Jaydos Lad] yells", "Генерал Вилл кричит"):
+                       "17:18:44 [Pablo] кричит", "[Jaydos Lad] yells", "Генерал Вилл кричит",
+                       "[Duu Da] крт", "[Sindrit South] RpuT", "[Kush Bane] кpичuт"):
             self.assertTrue(core.is_yell_header(header), header)
         for header in ("[Группа] [Кричит]", "[Arvel] шепчет", "[Pablo] говорит", "[Гильдия] [Brann]",
-                       "LFG Forever"):
+                       "LFG Forever", "[Pablo] грит", "[Pablo] гoвpт", "[Pablo] кот", "[Arvel] шепчет вам"):
             self.assertFalse(core.is_yell_header(header), header)
 
     def test_engine_skips_yells_only_when_enabled(self):
         import queue
         import translator as t
         t.log_activity = lambda *a, **k: None
-        lines = ["[Colonizer Hyld] кричит: WTB TB PORT", "[Группа] [Pablo]: hola amigos, vamos"]
-        for skip, expected in ((False, 2), (True, 1)):
+        lines = ["[Colonizer Hyld] кричит: WTB TB PORT", "[Группа] [Pablo]: hola amigos, vamos",
+                 "[Sindrit South] RpuT: [Enchanting]LFW - CRUSADER / FIERY WEP / YOUR MATS"]
+        for skip, expected in ((False, 3), (True, 1)):
             engine = t.Engine(dict(t.DEFAULT_CONFIG, skip_yells=skip), queue.Queue())
             for i in range(2):
                 engine.process_frame(lines, 1000.0 + i)
@@ -841,6 +843,14 @@ class YellsTest(unittest.TestCase):
             self.assertEqual(len(queued), expected, queued)
             if skip:
                 self.assertEqual(queued, ["hola amigos, vamos"])
+
+
+    def test_garbled_yell_verb_is_repaired(self):
+        self.assertEqual(core._repair_verb("[Sindrit South] RpuT: [Enchanting]LFW"),
+                         "[Sindrit South] кричит: [Enchanting]LFW")
+        self.assertEqual(core._repair_verb("[Duu Da] крт: [Enchanting] Duu Da's Enchanting"),
+                         "[Duu Da] кричит: [Enchanting] Duu Da's Enchanting")
+        self.assertEqual(core._repair_verb("[Pablo] говорит: hola"), "[Pablo] говорит: hola")
 
 
 class GameWordsTest(unittest.TestCase):
@@ -1285,3 +1295,81 @@ class InstallChoicesTest(unittest.TestCase):
             self.assertFalse(json.load(open(t.CONFIG_PATH, encoding="utf-8"))["anonymous_stats"])
         finally:
             t.APP_DIR, t.CONFIG_PATH = saved
+
+
+class ClipImageTest(unittest.TestCase):
+    """Ctrl+V скриншота в «Сообщить о проблеме»: DIB из буфера обмена → PNG без PIL."""
+
+    @staticmethod
+    def _decode_png(png: bytes):
+        import struct, zlib
+        pos, idat, width, height = 8, b"", 0, 0
+        while pos < len(png):
+            length = struct.unpack(">I", png[pos:pos + 4])[0]
+            kind, data = png[pos + 4:pos + 8], png[pos + 8:pos + 8 + length]
+            if kind == b"IHDR":
+                width, height = struct.unpack(">II", data[:8])
+            elif kind == b"IDAT":
+                idat += data
+            pos += 12 + length
+        raw, stride, rows, prev = zlib.decompress(idat), width * 3, [], None
+        for y in range(height):
+            kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+            if kind == 1:
+                for x in range(3, stride):
+                    line[x] = (line[x] + line[x - 3]) & 0xFF
+            rows.append(bytes(line))
+        return width, height, rows
+
+    def _dib(self, bits: int, top_down: bool, bitfields: bool) -> bytes:
+        import struct
+        pixels = [[(255, 0, 0), (0, 255, 0)], [(0, 0, 255), (10, 20, 30)]]  # RGB, сверху вниз
+        bpp = bits // 8
+        stride = (2 * bits + 31) // 32 * 4
+        order = pixels if top_down else pixels[::-1]
+        data = b""
+        for row in order:
+            line = b"".join(bytes((b, g, r) + ((b"\xff"[0],) if bpp == 4 else ())) for r, g, b in row)
+            data += line + b"\x00" * (stride - len(line))
+        header = struct.pack("<IiiHHIIiiII", 40, 2, -2 if top_down else 2, 1, bits, 3 if bitfields else 0,
+                             len(data), 0, 0, 0, 0)
+        masks = struct.pack("<III", 0xFF0000, 0xFF00, 0xFF) if bitfields else b""
+        return header + masks + data
+
+    def test_dib_to_png(self):
+        import clipimage
+        expected = [bytes((255, 0, 0, 0, 255, 0)), bytes((0, 0, 255, 10, 20, 30))]
+        for bits, top_down, bitfields in ((24, False, False), (32, False, False), (32, True, True)):
+            png = clipimage.dib_to_png(self._dib(bits, top_down, bitfields))
+            self.assertEqual(clipimage.png_size(png), (2, 2))
+            width, height, rows = self._decode_png(png)
+            self.assertEqual(rows, expected, (bits, top_down, bitfields))
+
+    def test_big_picture_is_halved_to_fit(self):
+        import random, struct
+        import clipimage
+        random.seed(7)
+        width, height = 900, 600
+        data = bytes(random.getrandbits(8) for _ in range(width * height * 3))
+        dib = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 24, 0, len(data), 0, 0, 0, 0) + data
+        png = clipimage.dib_to_png(dib, max_bytes=600_000)
+        self.assertLessEqual(len(png), 600_000)
+        self.assertLess(clipimage.png_size(png)[0], width)
+
+    def test_feedback_payload_and_limits(self):
+        import base64
+        import translator as t
+        payload = t.build_feedback(dict(t.DEFAULT_CONFIG), "текст", "", False, files=[("скриншот-1.png", b"abc")])
+        self.assertEqual(payload["files"], [{"name": "скриншот-1.png", "data": base64.b64encode(b"abc").decode()}])
+        dialog = t.FeedbackDialog.__new__(t.FeedbackDialog)  # без окна: проверяем только правила
+        said = []
+        dialog.files, dialog._say = [], lambda text, error=False: said.append((text, error))
+        dialog._thumbnail, dialog._render_files = (lambda name, data: None), (lambda: None)
+        dialog.add_file("скриншот-1.png", b"1")
+        dialog.add_file("скриншот-1.png", b"2")
+        self.assertEqual([f["name"] for f in dialog.files], ["скриншот-1.png", "скриншот-1 (2).png"])
+        dialog.add_file("big.png", b"x" * (t.FEEDBACK_MAX_FILE + 1))
+        self.assertTrue(said[-1][1])
+        for i in range(10):
+            dialog.add_file(f"{i}.txt", b"t")
+        self.assertEqual(len(dialog.files), t.FEEDBACK_MAX_FILES)
