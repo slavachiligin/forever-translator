@@ -316,11 +316,14 @@ def protect_incoming(text: str, keep_all: bool = False) -> tuple[str, list[str]]
 
     # ссылка уже по-русски («[[60R] Три властелина огня]») — переводчику её не отдаём, иначе он «улучшит» название
     text = _RU_LINK_RE.sub(lambda m: stash(m.group(0)), text)
+    text = _SLASH_RE.sub(lambda m: stash(m.group(0)), text)  # «/roll 99» — команда игры, не переводится
     if keep_all:
         text = _MONEY_RE.sub(lambda m: stash(m.group(0)), text)
     return _IN_RE.sub(hide, text), kept
 
 
+_SLASH_RE = re.compile(r"(?<![\w/])/(?:roll|random|rnd|r|w|p|ra|rw|g|s|y|1|2|3|4|5)(?:\s+\d+(?:-\d+)?)?(?![\w/])",
+                       re.IGNORECASE)
 _RU_LINK_RE = re.compile(r"\[(?:[^\[\]]|\[[^\[\]]*\])*[А-Яа-яЁё](?:[^\[\]]|\[[^\[\]]*\])*\]")
 
 

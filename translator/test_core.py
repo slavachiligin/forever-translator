@@ -1250,3 +1250,17 @@ class RaidMarksTest(unittest.TestCase):
         self.assertEqual(core.fix_mixed_scripts("риll баck"), "pull back")
         self.assertEqual(core.fix_mixed_scripts("тоve"), "move")
         self.assertEqual(core.fix_mixed_scripts("привет"), "привет")
+
+
+class GargulTest(unittest.TestCase):
+    def test_roll_countdown(self):
+        self.assertEqual(core.expand_abbreviations("Gargul: 5 seconds to rol!"), "Gargul: 5 seconds left to roll!")
+        self.assertEqual(core.expand_abbreviations("Gl: Stop your rols!"), "Gargul: the roll has ended!")
+        self.assertEqual(core.expand_abbreviations("Grl: You have 15 ss t rl n [Ремень] - x"),
+                         "Gargul: roll for [Ремень], 15 seconds left - x")
+        self.assertEqual(core.expand_abbreviations("gl all"), "good luck all")
+
+    def test_slash_commands_kept(self):
+        import wowslang
+        hidden, kept = wowslang.protect_incoming("/roll 99 for OS")
+        self.assertIn("/roll 99", kept)

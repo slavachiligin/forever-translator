@@ -333,13 +333,14 @@ _PULL_OBJECT = r"(?:the|that|this|those|these|it|them|him|her|mobs?|boss|pack|tr
 _MARKS = "skull|cross|moon|square|triangle|diamond|circle|star"
 _GAME_RULES = [
     # аддон добычи Gargul в рейде: «Gargul: 5 seconds to roll!» → Яндекс «5 секунд на раскатывание»
-    (re.compile(r"^(?:gargul|gargu|gargl|garg|grl|gl)\s*:\s*(?=.*\brol)", re.IGNORECASE), "Gargul: "),
+    (re.compile(r"^(?:gargul|gargu|gargl|garg|grl|gl)\s*:\s*(?=.*\b(?:rl|seconds?)\b|.*\byou\s+have\s+\d|.*\brol)", re.IGNORECASE), "Gargul: "),
     (re.compile(r"\bstop\s+(?:your\s+)?rol+s?\b", re.IGNORECASE), "the roll has ended"),
-    (re.compile(r"\b(?:you\s+have\s+)?(\d+)\s*(?:seconds?|secs?|se\s*s)\s+to\s+rol+\s+on\b", re.IGNORECASE),
-     r"\1 seconds left to roll for"),
+    # «You have 15 seconds to roll on [Ремень]» → «бросок на [Ремень], осталось 15 секунд»
+    (re.compile(r"\b(?:you\s+have\s+)?(\d+)\s*(?:seconds?|secs?|se\s*s)\s+to\s+rol+\s+on\s+(\[[^\]]*\]?)", re.IGNORECASE),
+     r"roll for \2, \1 seconds left"),
     # то же, но распознавание съело буквы: «Grl: You have 15 ss t rl n [Ремень…]» — формат у Gargul всегда один
-    (re.compile(r"^(Gargul: )you\s+have\s+(\d+)\s+\S{1,8}\s+\S{1,3}\s+\S{1,5}\s+\S{1,3}\s+(?=\[)", re.IGNORECASE),
-     r"\1\2 seconds left to roll for "),
+    (re.compile(r"^(Gargul: )you\s+have\s+(\d+)\s+\S{1,8}\s+\S{1,3}\s+\S{1,5}\s+\S{1,3}\s+(\[[^\]]*\]?)", re.IGNORECASE),
+     r"\1roll for \3, \2 seconds left"),
     (re.compile(r"\b(\d+)\s*(?:seconds?|secs?|se\s*s)\s+to\s+rol+\b", re.IGNORECASE), r"\1 seconds left to roll"),
     # «next pack very hard» → Яндекс «в следующий раз упаковываются»: pack — группа мобов
     (re.compile(r"\b(next|this|that|the|big|first|last|second|third|1st|2nd|3rd)\s+pack\b(?!\s+of\b)", re.IGNORECASE),
