@@ -324,7 +324,16 @@ ABBREVIATIONS.update({
 })
 _ABBREVIATION_RE = re.compile(r"\b(" + "|".join(map(re.escape, ABBREVIATIONS)) + r")\b", re.IGNORECASE)
 _PULL_OBJECT = r"(?:the|that|this|those|these|it|them|him|her|mobs?|boss|pack|trash|room|adds|more)"
+_MARKS = "skull|cross|moon|square|triangle|diamond|circle|star"
 _GAME_RULES = [
+    # «next pack very hard» → Яндекс «в следующий раз упаковываются»: pack — группа мобов
+    (re.compile(r"\b(next|this|that|the|big|first|last|second|third|1st|2nd|3rd)\s+pack\b(?!\s+of\b)", re.IGNORECASE),
+     r"\1 pack of mobs"),
+    # метки целей: «kill skull and cross» → «убить череп и крест» (без «метки» — непонятно)
+    (re.compile(r"\b(kill|focus|nuke)\s+(?:the\s+)?(" + _MARKS + r")\b(?:\s*(?:and|&|then|,)\s*(?:the\s+)?(" + _MARKS
+                + r")\b)?", re.IGNORECASE),
+     lambda m: f"kill {m.group(2)} marked target" + (f" and {m.group(3)} marked target" if m.group(3) else "")
+     + (" first" if m.group(1).lower() == "focus" else "")),
     # камень призыва: «stone guys» → Яндекс «каменные парни», «meeting stone» → «встреча со стоуном»
     (re.compile(r"\b(?:meeting|summon|summoning)\s+stone\b", re.IGNORECASE), "summoning stone"),
     (re.compile(r"\b(to|at)\s+(?:the\s+)?stone\b", re.IGNORECASE), r"\1 the summoning stone"),
@@ -512,7 +521,22 @@ def glossary_lookup(text: str) -> tuple[str | None, str] | None:
         plain = text.translate(_STRAY_ACCENTS)
         if plain != text:
             found = GLOSSARY.get(normalize(plain)) or GLOSSARY.get(normalize(plain.strip(" \"'*«»`")))
-    return found
+    return found or _MARK_ORDERS.get(normalize(text))
+
+
+# «moon sap», «sheep star», «kill skull» — команда целиком: контроль или атака по метке рейда
+_MARK_RU = {"skull": "«череп»", "cross": "«крест»", "x": "«крест»", "moon": "«луну»", "square": "«квадрат»",
+            "triangle": "«треугольник»", "diamond": "«ромб»", "circle": "«круг»", "star": "«звезду»"}
+_CC_RU = {"sap": "сап (оглушение разбойника) на", "sheep": "овцу (превращение) на", "poly": "овцу (превращение) на",
+          "polymorph": "овцу (превращение) на", "trap": "ловушку на", "shackle": "сковывание нежити на",
+          "banish": "изгнание на", "kill": "убить", "focus": "сначала бить"}
+_MARK_ORDERS: dict[str, tuple[str | None, str]] = {}
+for _mark, _mark_ru in _MARK_RU.items():
+    for _cc, _cc_ru in _CC_RU.items():
+        if _mark == "x" and _cc in ("kill", "focus"):
+            continue  # «kill x» — может быть игрок по имени X
+        for _key in (f"{_cc} {_mark}", f"{_mark} {_cc}"):
+            _MARK_ORDERS[_key] = ("en", f"{_cc_ru} {_mark_ru}")
 
 
 _LETTER_RE = re.compile(r"[^\W\d_]")
@@ -1291,6 +1315,7 @@ _LATIN_LETTER_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿß]")
 _CYR_LETTER_RE = re.compile(r"[А-Яа-яЁё]")
 _CYR_TWINS = set("АВЕЁКМНОРСТХаеёорсухіј")
 _SMALLCAPS_TO_LAT = str.maketrans("мтнвк", "MTHBK")
+_OCR_LOOSE_TO_LAT = str.maketrans("ибптгь", "ubnmrb")
 _LAT_TWINS = set("AaBCcEeHKkMOoPpTXxy")
 
 
@@ -1313,6 +1338,11 @@ def fix_mixed_scripts(text: str) -> str:
                 return caps.upper()
         if lat >= cyr and all(ch in _CYR_TWINS for ch in word if _CYR_LETTER_RE.match(ch)):
             return word.translate(_CYR_TO_LAT)
+        if lat >= cyr and not word[:1].isupper():
+            # «риll баck», «тоve»: распознавание читает u как и, b как б, m как т — латиница перевешивает
+            loose = word.translate(_OCR_LOOSE_TO_LAT).translate(_CYR_TO_LAT)
+            if not _CYR_LETTER_RE.search(loose):
+                return loose
         if cyr > lat and all(ch in _LAT_TWINS for ch in word if _LATIN_LETTER_RE.match(ch)):
             return word.translate(_LAT_TO_CYR)
         return word

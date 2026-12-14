@@ -85,22 +85,13 @@ class TrayMenu:
         if self.upd.get("state") in ("latest", "error"):
             self.upd = {"state": "idle"}  # «последняя версия» — пока меню открыто; потом снова «проверено в …»
         self.fly_page = None
-        self.win = tk.Toplevel(self.root)
+        self._dying = []
+        self.win, self.main_body = self._new_window("main")
         win = self.win
-        win.withdraw()
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.configure(bg=C["border"])
-        self.body = self.main_body = tk.Frame(win, bg=C["bg"])
-        self.body.pack(fill="both", expand=True, padx=1, pady=1)
+        self.body = self.main_body
         self.render()
-        win.bind("<Escape>", lambda _e: self.close())
-        win.bind("<FocusOut>", lambda _e: win.after(60, self._maybe_close))
         self._place()
-        win.deiconify()
-        win.lift()
-        self._round_corners(win)
-        win.update_idletasks()
+        self._present(win, None, "appear")
         try:
             self.h["force_foreground"](self.h["frame_hwnd"](win))  # Windows неохотно отдаёт фокус окну из трея
         except Exception:  # noqa: BLE001
@@ -109,9 +100,10 @@ class TrayMenu:
         self._precise_timer(True)
         self.h.get("menu_state", lambda on: None)(True)
         self._fg_at_open = self.h["foreground"]()
-        win.after(250, self._watch_foreground)
+        self.root.after(250, self._watch_foreground)  # не win.after: окно меню подменяется при перерисовке
 
     def close(self) -> None:
+        self._flush_transitions()
         self._stop_upd_anim()
         self._precise_timer(False)
         self.h.get("menu_state", lambda on: None)(False)
@@ -130,6 +122,7 @@ class TrayMenu:
             self._capture_key = None
             self.ui.hotkey_capturing = False
             self.ui.apply_hotkeys(announce=False)  # закрыли меню, не дождавшись сочетания — клавиши обратно
+        self._flush_transitions()
         if self._fly_open():
             self.fly.destroy()
         self.fly, self.fly_body, self.fly_page = None, None, None
@@ -138,27 +131,154 @@ class TrayMenu:
     def _open_fly(self, page: str) -> None:
         if not self.is_open():
             return  # меню уже закрыто (щелчок мимо) — подменю не к чему крепить
-        self._close_fly()
+        self._flush_transitions()
+        old = self.fly if self._fly_open() else None
+        if old is not None:
+            self._remember_typed()
+            if self._capture_key is not None:
+                self._capture_key = None
+                self.ui.hotkey_capturing = False
+                self.ui.apply_hotkeys(announce=False)
         self.fly_page = page
         self.expanded = set()
-        fly = self.fly = tk.Toplevel(self.root)
-        fly.withdraw()
-        fly.overrideredirect(True)
-        fly.attributes("-topmost", True)
-        fly.configure(bg=C["border"])
-        self.fly_body = tk.Frame(fly, bg=C["bg"])
-        self.fly_body.pack(fill="both", expand=True, padx=1, pady=1)
-        fly.bind("<Escape>", lambda _e: self._escape())
-        fly.bind("<KeyPress>", self._on_fly_key)
-        fly.bind("<Enter>", lambda _e: self._cancel_hover())  # мышь дошла до подменю — не закрывать
-        fly.bind("<FocusOut>", lambda _e: fly.after(60, self._maybe_close))
-        self.render()       # на главной подсвечивается открытый пункт
-        self._place()
+        self._refresh(main=True, fly=False)  # на главной подсвечивается открытый пункт
+        self.fly, self.fly_body = self._new_window("fly")
+        self._entry = None
         self.render_fly()
         self._place_fly()
-        fly.deiconify()
-        fly.lift()
-        self._round_corners(fly)
+        self._present(self.fly, old, "swap" if old is not None else "appear")
+
+    # --- окна без мигания ----------------------------------------------------------
+    # Tk рисует строки по одной прямо на экране, поэтому перестроенное на глазах меню «собиралось»
+    # и прыгало. Теперь любое окно рисуется полностью прозрачным и показывается уже готовым:
+    # плавно проявляется (открытие), мгновенно подменяет старое (переключатели) или проявляется
+    # поверх него (раскрытие группы). Прозрачность считает видеокарта — это всегда плавно.
+
+    FULL_ALPHA = 0.999  # ровно 1.0 снимает «прозрачность», и Windows перерисовывает окно — мигание
+
+    def _new_window(self, kind: str):
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.overrideredirect(True)
+        window.attributes("-topmost", True)
+        window.attributes("-alpha", 0.0)
+        window.configure(bg=C["border"])
+        body = tk.Frame(window, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        window.bind("<FocusOut>", lambda _e: self.root.after(60, self._maybe_close))
+        if kind == "main":
+            window.bind("<Escape>", lambda _e: self.close())
+        else:
+            window.bind("<Escape>", lambda _e: self._escape())
+            window.bind("<KeyPress>", self._on_fly_key)
+            window.bind("<Enter>", lambda _e: self._cancel_hover())  # мышь дошла до подменю — не закрывать
+        return window, body
+
+    def _set_alpha(self, window, value: float) -> None:
+        try:
+            window.attributes("-alpha", max(0.0, min(self.FULL_ALPHA, value)))
+        except tk.TclError:
+            pass
+
+    def _present(self, new, old=None, how: str = "swap") -> None:
+        """how: appear — проявляется; swap — мгновенно подменяет old; grow — проявляется поверх old;
+        shrink — old тает поверх нового."""
+        new.deiconify()
+        self._round_corners(new)
+        if how == "shrink" and old is not None:
+            self._set_alpha(new, self.FULL_ALPHA)
+            old.lift()
+        else:
+            new.lift()
+        try:
+            new.update_idletasks()
+            new.update()  # все строки нарисованы, пока окно прозрачное
+        except tk.TclError:
+            return
+        if old is not None:
+            self._dying.append(old)
+            self._move_focus(old, new)
+
+        def finish() -> None:
+            if old is not None:
+                if old in self._dying:
+                    self._dying.remove(old)
+                try:
+                    old.destroy()
+                except tk.TclError:
+                    pass
+
+        key = "win-main" if new is self.win else "win-fly"
+        if how == "swap":
+            self._set_alpha(new, self.FULL_ALPHA)
+            self.root.after(40, finish)  # кадр с обоими одинаковыми окнами — и старое убираем
+        elif how == "shrink" and old is not None:
+            self._animate(0.15, lambda t: self._set_alpha(old, self.FULL_ALPHA * (1 - self._ease(t))), finish, key)
+        else:
+            self._animate(0.17 if how == "grow" else 0.12,
+                          lambda t: self._set_alpha(new, self.FULL_ALPHA * self._ease(t)), finish, key)
+
+    def _move_focus(self, old, new) -> None:
+        """Старое окно было активным — активным становится новое (иначе Windows отдаст фокус игре
+        и меню закроется)."""
+        try:
+            active = self.h["foreground"]() == self.h["frame_hwnd"](old)
+            focused = self.root.focus_get()
+            had_focus = focused is not None and focused.winfo_toplevel() is old
+        except (tk.TclError, KeyError, Exception):  # noqa: BLE001
+            active, had_focus = False, False
+        if active or had_focus:
+            try:
+                self.h["force_foreground"](self.h["frame_hwnd"](new))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                new.focus_force()
+            except tk.TclError:
+                pass
+
+    def _flush_transitions(self) -> None:
+        """Новая перерисовка, пока не закончилась прошлая: прошлую доводим до конца сразу."""
+        jobs = self.__dict__.setdefault("_anim_jobs", {})
+        for key in [k for k in jobs if k.startswith("win-")]:
+            if jobs[key] is not None:
+                try:
+                    self.root.after_cancel(jobs[key])
+                except tk.TclError:
+                    pass
+            jobs[key] = None
+        for window in self.__dict__.get("_dying", []):
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+        self._dying = []
+        for window in (self.win, self.fly):
+            if window is not None and window.winfo_exists():
+                self._set_alpha(window, self.FULL_ALPHA)
+
+    def _refresh(self, main: bool = True, fly: bool = True, how: str = "swap", fold: str | None = None) -> None:
+        """Перерисовать меню и/или подменю: новое окно рисуется за кадром и подменяет старое."""
+        if not self.is_open():
+            return
+        self._flush_transitions()
+        if main:
+            old = self.win
+            self.win, self.main_body = self._new_window("main")
+            self.body = self.main_body
+            self.render()
+            self._place()
+            self._present(self.win, old, "swap")
+        if fly and self._fly_open():
+            old = self.fly
+            self.fly, self.fly_body = self._new_window("fly")
+            self.render_fly()
+            if fold is not None and fold in self._group_holders:
+                holder, _inner = self._group_holders[fold]
+                holder.pack_propagate(False)
+                holder.configure(height=1)
+            self._place_fly()
+            self._present(self.fly, old, how)
 
     def _our_windows(self) -> set:
         hwnds = set()
@@ -178,7 +298,7 @@ class TrayMenu:
         if foreground and foreground != self._fg_at_open and foreground not in self._our_windows():
             self.close()
             return
-        self.win.after(200, self._watch_foreground)
+        self.root.after(200, self._watch_foreground)
 
     def _maybe_close(self) -> None:
         # фокус ушёл в другое окно (в игру) — закрываем; если он в подменю — меню остаётся
@@ -195,7 +315,13 @@ class TrayMenu:
         fly, win = self.fly, self.win
         fly.update_idletasks()
         sw, sh = fly.winfo_screenwidth(), fly.winfo_screenheight()
-        width = min(max(int(WIDTH * self.scale * 0.92), fly.winfo_reqwidth()), sw - 16)
+        reserve, group_width = 0, 0
+        for holder, inner in self._group_holders.values():  # свёрнутые группы: окно потом раскроется вниз
+            if holder.winfo_exists():
+                group_width = max(group_width, inner.winfo_reqwidth() + 2)
+                now = holder.winfo_reqheight() if holder.winfo_manager() else 0
+                reserve += max(0, inner.winfo_reqheight() - now)
+        width = min(max(int(WIDTH * self.scale * 0.92), fly.winfo_reqwidth(), group_width), sw - 16)
         height = fly.winfo_reqheight()
         mx, my, mw = win.winfo_rootx(), win.winfo_rooty(), win.winfo_width()
         left = mx - width - 4 if self._fly_left() else mx + mw + 4
@@ -203,8 +329,9 @@ class TrayMenu:
             left = mx + mw + 4 if self._fly_left() else mx - width - 4
         row = self._anchor_rows.get(PARENT.get(self.fly_page, self.fly_page))
         top = (row.winfo_rooty() - 6) if row is not None and row.winfo_exists() else my
-        top = max(8, min(top, sh - height - 8))
+        top = max(8, min(top, sh - height - reserve - 8))
         fly.geometry(f"{width}x{height}+{left}+{top}")
+        self._fly_geom = (width, height, left, top)
 
     def _place(self) -> None:
         win = self.win
@@ -237,11 +364,7 @@ class TrayMenu:
             self.close()
         self.ui._handle_event(("tray", action))
         if not close and self.is_open():
-            self.render()
-            self._place()
-            if self._fly_open():
-                self.render_fly()
-                self._place_fly()
+            self._refresh(main=True, fly=True)
 
     _timer_on = False
 
@@ -293,55 +416,63 @@ class TrayMenu:
     def _ease(t: float) -> float:
         return 1 - (1 - t) ** 3  # быстро в начале, мягко в конце
 
-    def _toggle_group(self, name: str) -> None:
-        """Раскрывающийся список внутри подменю («Свои сообщения»): выезжает и прячется плавно.
-        Окно меняет размер один раз, а не на каждом кадре (от этого и были рывки): при раскрытии —
-        сразу до полного, при сворачивании — в конце."""
-        if name in self.expanded:
-            self._animate_group(name, opening=False)
-            return
-        self.expanded = {name}
-        self.render_fly()  # группа уже целиком — окно сразу нужного размера
-        self._place_fly()
-        holder, _inner = self._group_holders.get(name, (None, None))
-        if holder is not None:
-            holder.pack_propagate(False)
-            holder.configure(height=1)
-        self._animate_group(name, opening=True)
+    _sliding = False
 
-    def _group_box(self, name: str) -> tk.Frame:
+    def _toggle_group(self, name: str) -> None:
+        """«Свои сообщения ▾»: варианты выезжают из-под строки, строки ниже съезжают вниз, окно растёт
+        вниз вместе с ними (верх подменю на месте — место оставлено заранее). Сначала подменю молча
+        подменяется точно таким же, но уже с вариантами внутри (свёрнутыми), — дальше двигается только
+        высота, ничего не перестраивается."""
+        if self._sliding or not self._fly_open():
+            return
+        if name not in self.expanded:
+            self.expanded = {name}
+            self._refresh(main=False, fly=True, how="swap", fold=name)
+            self._slide_group(name, opening=True)
+        else:
+            def done() -> None:
+                self.expanded = set()
+                self._refresh(main=False, fly=True, how="swap")
+            self._slide_group(name, opening=False, done=done)
+
+    def _slide_group(self, name: str, opening: bool, done=None) -> None:
+        holder, inner = self._group_holders.get(name, (None, None))
+        fly = self.fly
+        if holder is None or not holder.winfo_exists() or not getattr(self, "_fly_geom", None):
+            if done:
+                done()
+            return
+        full = max(1, inner.winfo_reqheight())
+        width, height, left, top = self._fly_geom
+        base = height - (1 if opening else full)  # высота окна без группы
+        holder.pack_propagate(False)
+        self._sliding = True
+
+        def frame(t: float) -> None:
+            k = self._ease(t)
+            h = max(1, round(full * (k if opening else 1 - k)))
+            holder.configure(height=h)
+            fly.geometry(f"{width}x{base + h}+{left}+{top}")
+            fly.update_idletasks()  # строки и край окна сдвигаются в одном кадре
+
+        def finish() -> None:
+            self._sliding = False
+            if fly.winfo_exists():
+                self._fly_geom = (width, base + (full if opening else 1), left, top)
+            if done:
+                done()
+
+        self._animate(0.2 if opening else 0.17, frame, finish, key="group")
+
+    def _group_box(self, name: str, shown: bool) -> tk.Frame:
+        """Группа строится всегда: свёрнутая просто не показана — по ней видно, сколько места оставить."""
         holder = tk.Frame(self.body, bg=C["bg"])
-        holder.pack(fill="x")
+        if shown:
+            holder.pack(fill="x")
         inner = tk.Frame(holder, bg=C["bg"])
         inner.pack(fill="x", side="top")
         self._group_holders[name] = (holder, inner)
         return inner
-
-    def _animate_group(self, name: str, opening: bool) -> None:
-        holder, inner = self._group_holders.get(name, (None, None))
-        if holder is None or not holder.winfo_exists():
-            if not opening:
-                self.expanded = set()
-                self.render_fly()
-                self._place_fly()
-            return
-        full = max(1, inner.winfo_reqheight())
-        holder.pack_propagate(False)
-
-        def frame(t: float) -> None:
-            k = self._ease(t)
-            holder.configure(height=max(1, round(full * (k if opening else 1 - k))))
-
-        def done() -> None:
-            if opening:
-                if holder.winfo_exists():
-                    holder.pack_propagate(True)
-            else:
-                self.expanded = set()
-                self.render_fly()
-                self._place_fly()
-
-        self._animate(0.22 if opening else 0.18, frame, done)
 
     # --- раскладка ---------------------------------------------------------------
 
@@ -358,6 +489,7 @@ class TrayMenu:
         self.body = self.fly_body
         self._remember_typed()
         self._entry = None
+        self._group_holders = {}
         try:
             for child in self.body.winfo_children():
                 child.destroy()
@@ -399,8 +531,7 @@ class TrayMenu:
         if self._fly_open():
             self._close_fly()
             if self.is_open():
-                self.render()
-                self._place()
+                self._refresh(main=True, fly=False)
 
     def _translator_title(self) -> str:
         cfg, providers = self.ui.config, self.h["providers"]
@@ -483,14 +614,13 @@ class TrayMenu:
         own_titles = dict(h["own_modes"])
         self._row("Свои сообщения", value=own_titles.get(own, "").split(" — ")[0].lower(), chevron="own",
                   action=lambda: self._toggle_group("own"))
-        if "own" in self.expanded:
-            box, saved = self._group_box("own"), self.body
-            self.body = box
-            try:
-                for mode, title in h["own_modes"]:
-                    self._row(title, radio=mode == own, indent=22, action=lambda m=mode: self._do(f"own:{m}"))
-            finally:
-                self.body = saved
+        box, saved = self._group_box("own", "own" in self.expanded), self.body
+        self.body = box
+        try:
+            for mode, title in h["own_modes"]:
+                self._row(title, radio=mode == own, indent=22, action=lambda m=mode: self._do(f"own:{m}"))
+        finally:
+            self.body = saved
         self._section("Ответ и окно")
         self._row("Ответ сразу в канал", switch=cfg.get("reply_channel_prefix", True),
                   action=lambda: self._do("toggle_channel_prefix"))
@@ -512,10 +642,7 @@ class TrayMenu:
             return
         self._key_status = None
         self.fly_page = page
-        self.render()
-        self._place()
-        self.render_fly()
-        self._place_fly()
+        self._refresh(main=True, fly=True)
         if page in ("gemini_key", "deepl_key"):
             self._focus_fly(self._entry)
 
@@ -622,8 +749,7 @@ class TrayMenu:
         self._capture_msg = ("Жми сочетание: например Shift+Enter или F9. Esc — отмена.", C["gold"])
         self.ui.hotkey_capturing = True
         self.ui.suspend_hotkeys()  # иначе нажатое сочетание перехватит сама программа
-        self.render_fly()
-        self._place_fly()
+        self._refresh(main=False, fly=True)
         self._focus_fly()
 
     def _on_fly_key(self, event) -> str | None:
@@ -646,8 +772,7 @@ class TrayMenu:
                 return "break"
         else:
             return "break"  # пока зажат только Ctrl/Shift — ждём основную клавишу
-        self.render_fly()
-        self._place_fly()
+        self._refresh(main=False, fly=True)
         return "break"
 
     def _end_capture(self, message: tuple[str, str] | None) -> None:
@@ -656,10 +781,7 @@ class TrayMenu:
         self.ui.hotkey_capturing = False
         self.ui.apply_hotkeys(announce=False)
         if self.is_open():
-            self.render()
-            self._place()
-            self.render_fly()
-            self._place_fly()
+            self._refresh(main=True, fly=True)
 
     def _reset_hotkeys(self) -> None:
         cfg = self.ui.config
@@ -920,7 +1042,7 @@ class TrayMenu:
             pill.pack(side="right")
             pill.bind("<Button-1>", lambda _e: self._install_inline())
         else:
-            text = {"idle": self._checked_text(), "latest": "проверено только что", "error": "повторить",
+            text = {"idle": self._checked_text(), "error": "повторить",
                     "downloading": st.get("size", "")}.get(state, "")
             if text:
                 hint = tk.Label(inner, text=text, bg=bg, fg=C["muted"] if state == "error" else C["faint"],
@@ -1084,16 +1206,9 @@ class TrayMenu:
             return
         box = getattr(self, "_upd_box", None)
         if box is None or not box.winfo_exists():
-            self.render()
-            self._place()
+            self._refresh(main=True, fly=False)
             return
-        self._fill_upd()
-        self.win.update_idletasks()
-        if (self.win.winfo_reqwidth() > self.win.winfo_width()
-                or self.win.winfo_reqheight() != self.win.winfo_height()):
-            self._place()
-            if self._fly_open():
-                self._place_fly()
+        self._fill_upd()  # строка той же высоты — окно не трогаем
 
     def _bind(self, widgets, normal: str, hover: str, action, danger_label=None) -> None:
         def paint(color, fg=None):

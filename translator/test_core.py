@@ -1231,3 +1231,22 @@ class StrayAccentTest(unittest.TestCase):
     def test_ready_with_ocr_accent(self):
         self.assertEqual(core.glossary_lookup("RÉady"), ("en", "готов"))
         self.assertIsNone(core.glossary_lookup("café"))
+
+
+class RaidMarksTest(unittest.TestCase):
+    def test_marks_and_cc(self):
+        self.assertEqual(core.glossary_lookup("moon sap"), ("en", "сап (оглушение разбойника) на «луну»"))
+        self.assertEqual(core.glossary_lookup("Sheep star"), ("en", "овцу (превращение) на «звезду»"))
+        self.assertEqual(core.glossary_lookup("kill skull"), ("en", "убить «череп»"))
+        self.assertIsNone(core.glossary_lookup("kill x"))
+
+    def test_kill_marks_in_sentence(self):
+        self.assertEqual(core.expand_abbreviations("need fast kill skull and cross"),
+                         "need fast kill skull marked target and cross marked target")
+        self.assertIn("pack of mobs", core.expand_abbreviations("guys next pack very hard"))
+        self.assertNotIn("of mobs of", core.expand_abbreviations("next pack of mobs"))
+
+    def test_loose_ocr_letters(self):
+        self.assertEqual(core.fix_mixed_scripts("риll баck"), "pull back")
+        self.assertEqual(core.fix_mixed_scripts("тоve"), "move")
+        self.assertEqual(core.fix_mixed_scripts("привет"), "привет")
