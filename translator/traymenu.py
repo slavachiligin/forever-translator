@@ -10,6 +10,7 @@ import ctypes
 import math
 import time
 import tkinter as tk
+import _tkinter
 
 C = {
     "bg": "#16171e", "hover": "#252836", "border": "#30344a", "card": "#1e2030",
@@ -55,6 +56,9 @@ class TrayMenu:
         self._upd_job = None
         # раскрывающиеся группы («Свои сообщения») — плавно
         self._group_holders: dict = {}
+        self._row_offsets: dict = {}  # где строки главного меню (от верха окна)
+        self._main_geom = (0, 0, 0, 0)
+        self._sliding = False
         root = ui.root
         self.font = ("Segoe UI", 10)
         self.font_bold = ("Segoe UI Semibold", 10)
@@ -180,6 +184,18 @@ class TrayMenu:
         except tk.TclError:
             pass
 
+    def _paint_now(self, window) -> None:
+        """Дорисовать окно, пока оно прозрачное: события окон и отложенная отрисовка Tk — но не таймеры
+        (update() запускал и их: посреди перерисовки закрывалось подменю, меню закрывалось само)."""
+        flags = _tkinter.WINDOW_EVENTS | _tkinter.IDLE_EVENTS | _tkinter.DONT_WAIT
+        try:
+            window.update_idletasks()
+            for _ in range(500):
+                if not self.root.tk.dooneevent(flags):
+                    break
+        except tk.TclError:
+            pass
+
     def _present(self, new, old=None, how: str = "swap") -> None:
         """how: appear — проявляется; swap — мгновенно подменяет old; grow — проявляется поверх old;
         shrink — old тает поверх нового."""
@@ -190,11 +206,14 @@ class TrayMenu:
             old.lift()
         else:
             new.lift()
+        self._paint_now(new)  # все строки нарисованы, пока окно прозрачное
         try:
-            new.update_idletasks()
-            new.update()  # все строки нарисованы, пока окно прозрачное
+            if not new.winfo_exists():
+                return
         except tk.TclError:
             return
+        if new is self.win:
+            self._remember_rows()
         if old is not None:
             self._dying.append(old)
             self._move_focus(old, new)
@@ -211,7 +230,7 @@ class TrayMenu:
         key = "win-main" if new is self.win else "win-fly"
         if how == "swap":
             self._set_alpha(new, self.FULL_ALPHA)
-            self.root.after(40, finish)  # кадр с обоими одинаковыми окнами — и старое убираем
+            self.__dict__.setdefault("_anim_jobs", {})[key] = self.root.after(40, finish)  # кадр с обоими — и старое убираем
         elif how == "shrink" and old is not None:
             self._animate(0.15, lambda t: self._set_alpha(old, self.FULL_ALPHA * (1 - self._ease(t))), finish, key)
         else:
@@ -240,6 +259,14 @@ class TrayMenu:
     def _flush_transitions(self) -> None:
         """Новая перерисовка, пока не закончилась прошлая: прошлую доводим до конца сразу."""
         jobs = self.__dict__.setdefault("_anim_jobs", {})
+        if self._sliding and getattr(self, "_slide_end", None):  # щёлкнули во время гармошки
+            if jobs.get("group") is not None:
+                try:
+                    self.root.after_cancel(jobs["group"])
+                except tk.TclError:
+                    pass
+                jobs["group"] = None
+            self._slide_end()
         for key in [k for k in jobs if k.startswith("win-")]:
             if jobs[key] is not None:
                 try:
@@ -282,7 +309,7 @@ class TrayMenu:
 
     def _our_windows(self) -> set:
         hwnds = set()
-        for window in (self.win, self.fly):
+        for window in (self.win, self.fly, *self.__dict__.get("_dying", [])):
             if window is not None and window.winfo_exists():
                 try:
                     hwnds.add(self.h["frame_hwnd"](window))
@@ -296,13 +323,19 @@ class TrayMenu:
             return
         foreground = self.h["foreground"]()
         if foreground and foreground != self._fg_at_open and foreground not in self._our_windows():
-            self.close()
-            return
+            if self._pointer_inside():  # фокус на миг потерялся при смене окна, а человек в меню
+                try:
+                    self.h["force_foreground"](self.h["frame_hwnd"](self.fly if self._fly_open() else self.win))
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                self.close()
+                return
         self.root.after(200, self._watch_foreground)
 
     def _maybe_close(self) -> None:
         # фокус ушёл в другое окно (в игру) — закрываем; если он в подменю — меню остаётся
-        if self.is_open() and self.win.focus_get() is None:
+        if self.is_open() and self.win.focus_get() is None and not self._pointer_inside():
             self.close()
 
     def _fly_left(self) -> bool:
@@ -314,7 +347,8 @@ class TrayMenu:
             return
         fly, win = self.fly, self.win
         fly.update_idletasks()
-        sw, sh = fly.winfo_screenwidth(), fly.winfo_screenheight()
+        wl, wt, wr, wb = self._work_area()
+        sw = wr - wl
         reserve, group_width = 0, 0
         for holder, inner in self._group_holders.values():  # свёрнутые группы: окно потом раскроется вниз
             if holder.winfo_exists():
@@ -323,28 +357,71 @@ class TrayMenu:
                 reserve += max(0, inner.winfo_reqheight() - now)
         width = min(max(int(WIDTH * self.scale * 0.92), fly.winfo_reqwidth(), group_width), sw - 16)
         height = fly.winfo_reqheight()
-        mx, my, mw = win.winfo_rootx(), win.winfo_rooty(), win.winfo_width()
+        mw, _mh, mx, my = self._main_geom  # окно меню может быть ещё не показано — берём заданное место
         left = mx - width - 4 if self._fly_left() else mx + mw + 4
-        if left < 8 or left + width > sw - 8:
+        if left < wl + 8 or left + width > wr - 8:
             left = mx + mw + 4 if self._fly_left() else mx - width - 4
-        row = self._anchor_rows.get(PARENT.get(self.fly_page, self.fly_page))
-        top = (row.winfo_rooty() - 6) if row is not None and row.winfo_exists() else my
-        top = max(8, min(top, sh - height - reserve - 8))
+        page = PARENT.get(self.fly_page, self.fly_page)
+        row = self._anchor_rows.get(page)
+        if row is not None and row.winfo_exists() and row.winfo_ismapped() and win.winfo_ismapped():
+            top = row.winfo_rooty() - 6
+        else:
+            top = my + self._row_offsets.get(page, 0) - 6
+        top = max(wt + 8, min(top, wb - height - reserve - 8))
         fly.geometry(f"{width}x{height}+{left}+{top}")
         self._fly_geom = (width, height, left, top)
+
+    def _work_area(self) -> tuple[int, int, int, int]:
+        """Экран без панели задач: меню не должно уходить под неё."""
+        class Rect(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long),
+                        ("bottom", ctypes.c_long)]
+        rect = Rect()
+        try:
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0) and rect.bottom > rect.top:
+                return rect.left, rect.top, rect.right, rect.bottom  # SPI_GETWORKAREA
+        except Exception:  # noqa: BLE001
+            pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+    def _remember_rows(self) -> None:
+        try:
+            base = self.win.winfo_rooty()
+            for page, row in self._anchor_rows.items():
+                if row.winfo_exists() and row.winfo_ismapped():
+                    self._row_offsets[page] = row.winfo_rooty() - base
+        except tk.TclError:
+            pass
+
+    def _pointer_inside(self) -> bool:
+        """Курсор над меню или подменю."""
+        try:
+            px, py = self.root.winfo_pointerxy()
+        except tk.TclError:
+            return False
+        for window in (self.win, self.fly):
+            try:
+                if window is not None and window.winfo_exists() and window.winfo_ismapped():
+                    x, y = window.winfo_rootx(), window.winfo_rooty()
+                    if x <= px < x + window.winfo_width() and y <= py < y + window.winfo_height():
+                        return True
+            except tk.TclError:
+                pass
+        return False
 
     def _place(self) -> None:
         win = self.win
         win.update_idletasks()
         height = win.winfo_reqheight()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        wl, wt, wr, wb = self._work_area()
         x, y = self.anchor
         # ширина — по самой длинной строке (шрифты на разных компьютерах разной ширины), но не меньше обычной
-        width = min(max(int(WIDTH * self.scale), win.winfo_reqwidth()), sw - 16)
-        left = min(max(8, x - width + 24), sw - width - 8)
-        top = y - height - 12 if y > sh / 2 else y + 12  # над панелью задач, если она снизу
-        top = max(8, min(top, sh - height - 8))
+        width = min(max(int(WIDTH * self.scale), win.winfo_reqwidth()), wr - wl - 16)
+        left = min(max(wl + 8, x - width + 24), wr - width - 8)
+        top = y - height - 12 if y > (wt + wb) / 2 else y + 12  # над панелью задач, если она снизу
+        top = max(wt + 8, min(top, wb - height - 8))
         win.geometry(f"{width}x{height}+{left}+{top}")
+        self._main_geom = (width, height, left, top)
 
     def _round_corners(self, window) -> None:
         """Windows 11 — скруглённые углы окна (на Windows 10 просто ничего не делает)."""
@@ -389,6 +466,7 @@ class TrayMenu:
                 pass
         start = time.perf_counter()
         stamps: list[float] = []
+        work: list[float] = []
 
         def tick() -> None:
             now = time.perf_counter()
@@ -399,14 +477,17 @@ class TrayMenu:
             except tk.TclError:
                 jobs[key] = None
                 return
+            work.append(time.perf_counter() - now)
             if t < 1.0:
                 jobs[key] = self.root.after(8, tick)
             else:
                 jobs[key] = None
                 worst = max((b - a for a, b in zip(stamps, stamps[1:])), default=0.0) * 1000
-                if worst > 40:  # заметный рывок — пишем в журнал, чтобы было видно на реальном компьютере
+                if worst > 40 or self.h.get("log_all_anims"):  # рывок — в журнал, чтобы было видно у игроков
                     self.h.get("log", lambda *_: None)(
-                        f"анимация меню ({key}): {len(stamps)} кадров, худший интервал {worst:.0f} мс")
+                        f"анимация меню ({key}): {len(stamps)} кадров, худший интервал {worst:.0f} мс, "
+                        f"работа кадра в среднем {sum(work) / max(1, len(work)) * 1000:.0f} мс, "
+                        f"максимум {max(work, default=0) * 1000:.0f} мс")
                 if done:
                     done()
 
@@ -419,50 +500,116 @@ class TrayMenu:
     _sliding = False
 
     def _toggle_group(self, name: str) -> None:
-        """«Свои сообщения ▾»: варианты выезжают из-под строки, строки ниже съезжают вниз, окно растёт
-        вниз вместе с ними (верх подменю на месте — место оставлено заранее). Сначала подменю молча
-        подменяется точно таким же, но уже с вариантами внутри (свёрнутыми), — дальше двигается только
-        высота, ничего не перестраивается."""
+        """«Свои сообщения ▾» — гармошкой. Оба вида подменю (свёрнутое и раскрытое) рисуются целиком
+        заранее, одно над другим; за кадр только сдвигается окно с нижними строками и меняется обрезка
+        другого. Ничего не перестраивается и не перерисовывается — плавно, даже когда игра грузит
+        компьютер (раньше каждый кадр пересчитывал все строки: 20–30 мс, 6 кадров вместо 15)."""
         if self._sliding or not self._fly_open():
             return
-        if name not in self.expanded:
-            self.expanded = {name}
-            self._refresh(main=False, fly=True, how="swap", fold=name)
-            self._slide_group(name, opening=True)
-        else:
-            def done() -> None:
-                self.expanded = set()
-                self._refresh(main=False, fly=True, how="swap")
-            self._slide_group(name, opening=False, done=done)
-
-    def _slide_group(self, name: str, opening: bool, done=None) -> None:
-        holder, inner = self._group_holders.get(name, (None, None))
-        fly = self.fly
-        if holder is None or not holder.winfo_exists() or not getattr(self, "_fly_geom", None):
-            if done:
-                done()
+        opening = name not in self.expanded
+        self._flush_transitions()
+        old, old_geom = self.fly, self._fly_geom
+        holder = self._group_holders.get(name, (None, None))[0]
+        group_top = None
+        try:
+            if not opening and holder is not None and holder.winfo_ismapped():
+                group_top = holder.winfo_rooty() - old.winfo_rooty()
+        except tk.TclError:
+            pass
+        self.expanded = {name} if opening else set()
+        new, self.fly_body = self._new_window("fly")
+        self.fly = new
+        self.render_fly()
+        self._place_fly()
+        new.deiconify()
+        self._round_corners(new)
+        old.lift()  # новое пока прозрачное и под старым
+        self._paint_now(new)
+        try:
+            if opening:
+                holder = self._group_holders.get(name, (None, None))[0]
+                if holder is not None and holder.winfo_ismapped():
+                    group_top = holder.winfo_rooty() - new.winfo_rooty()
+            usable = group_top is not None and old.winfo_exists() and new.winfo_exists() and old_geom
+        except tk.TclError:
+            usable = False
+        if not usable:  # не вышло — просто подменяем
+            self._set_alpha(new, self.FULL_ALPHA)
+            new.lift()
+            self._move_focus(old, new)
+            try:
+                old.destroy()
+            except tk.TclError:
+                pass
             return
-        full = max(1, inner.winfo_reqheight())
-        width, height, left, top = self._fly_geom
-        base = height - (1 if opening else full)  # высота окна без группы
-        holder.pack_propagate(False)
+        tall, short = (new, old) if opening else (old, new)  # раскрытое окно стоит, свёрнутое едет
+        tall_h = (self._fly_geom if opening else old_geom)[1]
+        width, short_h, left, top = old_geom if opening else self._fly_geom
+        full = max(1, tall_h - short_h)
+        self._dying.append(old)
+        if opening:
+            self._region(tall, 0, short_h)
+            self._set_alpha(tall, self.FULL_ALPHA)  # под старым, такое же сверху — ничего не видно
+            self._region(short, group_top, short_h)  # от старого остаются только строки ниже группы
+        else:
+            self._move(short, left, top + full)  # нижние строки нового — ровно на месте нижних строк старого
+            self._region(short, group_top, short_h)
+            short.lift()
+            self._set_alpha(short, self.FULL_ALPHA)
         self._sliding = True
 
         def frame(t: float) -> None:
             k = self._ease(t)
-            h = max(1, round(full * (k if opening else 1 - k)))
-            holder.configure(height=h)
-            fly.geometry(f"{width}x{base + h}+{left}+{top}")
-            fly.update_idletasks()  # строки и край окна сдвигаются в одном кадре
+            off = round(full * (k if opening else 1 - k))
+            self._move(short, left, top + off)
+            self._region(tall, 0, off + short_h)
 
         def finish() -> None:
             self._sliding = False
-            if fly.winfo_exists():
-                self._fly_geom = (width, base + (full if opening else 1), left, top)
-            if done:
-                done()
+            self._slide_end = None
+            keep, drop = (tall, short) if opening else (short, tall)
+            self._region(keep, None, None)
+            if not opening:
+                self._move(short, left, top)
+                try:
+                    short.geometry(f"{width}x{short_h}+{left}+{top}")
+                except tk.TclError:
+                    pass
+            self._move_focus(drop, keep)
+            if drop in self._dying:
+                self._dying.remove(drop)
+            try:
+                drop.destroy()
+            except tk.TclError:
+                pass
 
+        self._slide_end = finish
         self._animate(0.2 if opening else 0.17, frame, finish, key="group")
+
+    def _region(self, window, y0, y1) -> None:
+        """Видна только полоса окна от y0 до y1 (None — всё окно). Без перерисовки: всё уже нарисовано."""
+        try:
+            user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+            gdi32.CreateRectRgn.restype = ctypes.c_void_p
+            user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+            hwnd = ctypes.c_void_p(self.h["frame_hwnd"](window))
+            if y0 is None:
+                user32.SetWindowRgn(hwnd, None, False)
+            else:
+                user32.SetWindowRgn(hwnd, gdi32.CreateRectRgn(0, int(y0), 20000, int(y1)), False)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _move(self, window, x: int, y: int) -> None:
+        """Сдвинуть окно сразу (через Tk сдвиг случился бы только в простое — рассинхрон с обрезкой)."""
+        try:
+            user32 = ctypes.windll.user32
+            user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            user32.SetWindowPos(ctypes.c_void_p(self.h["frame_hwnd"](window)), None, int(x), int(y), 0, 0,
+                                0x0001 | 0x0004 | 0x0010)  # NOSIZE | NOZORDER | NOACTIVATE
+        except Exception:  # noqa: BLE001
+            pass
 
     def _group_box(self, name: str, shown: bool) -> tk.Frame:
         """Группа строится всегда: свёрнутая просто не показана — по ней видно, сколько места оставить."""
@@ -484,7 +631,7 @@ class TrayMenu:
         tk.Frame(self.body, bg=C["bg"], height=6).pack(fill="x")
 
     def render_fly(self) -> None:
-        if not self._fly_open():
+        if not self._fly_open() or self.fly_page is None:
             return
         self.body = self.fly_body
         self._remember_typed()
