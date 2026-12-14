@@ -1264,3 +1264,24 @@ class GargulTest(unittest.TestCase):
         import wowslang
         hidden, kept = wowslang.protect_incoming("/roll 99 for OS")
         self.assertIn("/roll 99", kept)
+
+
+class InstallChoicesTest(unittest.TestCase):
+    def test_stats_choice_applied_once(self):
+        import json, tempfile
+        import translator as t
+        folder = tempfile.mkdtemp()
+        saved = (t.APP_DIR, t.CONFIG_PATH)
+        try:
+            t.APP_DIR, t.CONFIG_PATH = folder, os.path.join(folder, "config.json")
+            with open(t.CONFIG_PATH, "w", encoding="utf-8") as fh:
+                json.dump({"hotkey": "ctrl+shift+t", "anonymous_stats": True}, fh)
+            with open(os.path.join(folder, "install_choices.json"), "w", encoding="utf-8") as fh:
+                json.dump({"anonymous_stats": False}, fh)
+            config = t.load_config()
+            self.assertFalse(config["anonymous_stats"])
+            self.assertEqual(config["hotkey"], "ctrl+shift+t")  # остальные настройки не тронуты
+            self.assertFalse(os.path.exists(os.path.join(folder, "install_choices.json")))
+            self.assertFalse(json.load(open(t.CONFIG_PATH, encoding="utf-8"))["anonymous_stats"])
+        finally:
+            t.APP_DIR, t.CONFIG_PATH = saved

@@ -27,6 +27,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import installkit as kit  # noqa: E402
 
 PAYLOAD = os.path.join(HERE, "payload.zip")
+PRIVACY = os.path.join(HERE, "privacy_ru.txt")
+CHOICES_FILE = "install_choices.json"  # выбор в установщике; программа применит его при запуске
+
+
+def current_stats_choice(install_dir: str | None) -> bool:
+    """Галочка «Анонимная статистика» — как сейчас в настройках (при обновлении или после удаления
+    с сохранёнными настройками), для новой установки — включена."""
+    import json
+    for path in ([os.path.join(install_dir, "config.json")] if install_dir else []) + \
+            [os.path.join(kit.backup_dir(), "config.backup.json")]:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return bool(json.load(fh).get("anonymous_stats", True))
+        except (OSError, ValueError):
+            continue
+    return True
 VERSION_FILE = os.path.join(HERE, "payload_version.txt")
 
 C = {"bg": "#16171e", "card": "#1e2030", "border": "#30344a", "text": "#eceef4", "muted": "#8b90a7",
@@ -90,7 +106,8 @@ def check_target(install_dir: str) -> None:
                            "так при удалении программы ничего лишнего не сотрётся.")
 
 
-def install(install_dir: str, desktop: bool, autostart: bool, progress=lambda done, total: None) -> None:
+def install(install_dir: str, desktop: bool, autostart: bool, progress=lambda done, total: None,
+            stats: bool | None = None) -> None:
     check_target(install_dir)
     ensure_dir(install_dir)
     stop_running(install_dir)
@@ -115,6 +132,10 @@ def install(install_dir: str, desktop: bool, autostart: bool, progress=lambda do
                     time.sleep(0.5)
             progress(number, len(members))
     kit.restore_config(install_dir)
+    if stats is not None:
+        import json
+        with open(os.path.join(install_dir, CHOICES_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"anonymous_stats": bool(stats)}, fh)
     exe = os.path.join(install_dir, kit.EXE_NAME)
     paths = kit.shortcut_paths()
     kit.make_shortcut(paths["start"], exe, install_dir, "Переводчик чата World of Warcraft")
@@ -146,7 +167,7 @@ def dark_title(window: tk.Tk) -> None:
 
 
 class Wizard:
-    W, H = 640, 500
+    W, H = 640, 524
 
     def __init__(self) -> None:
         try:
@@ -179,6 +200,7 @@ class Wizard:
         self.desktop = tk.BooleanVar(value=os.path.exists(kit.shortcut_paths()["desktop"]) if self.current else True)
         self.autostart = tk.BooleanVar(value=kit.autostart_enabled() if self.current else False)
         self.run_after = tk.BooleanVar(value=True)
+        self.stats = tk.BooleanVar(value=current_stats_choice(self.current))
         self.version = payload_version()
         self._logo = None
         try:
@@ -303,6 +325,15 @@ class Wizard:
         options.pack(fill="x", pady=(14, 0))
         self._check(options, "Ярлык на рабочем столе", self.desktop)
         self._check(options, "Запускать вместе с Windows", self.autostart)
+        self._check(options, "Анонимная статистика — без ников и текста чата", self.stats)
+        note = tk.Frame(main, bg=C["bg"])
+        note.pack(fill="x", pady=(6, 0))
+        tk.Label(note, text="Чат переводят онлайн-переводчики. Что и куда отправляется —", bg=C["bg"], fg=C["faint"],
+                 font=self.f["small"]).pack(side="left")
+        link = tk.Label(note, text="политика конфиденциальности", bg=C["bg"], fg="#a99bff", font=self.f["small"],
+                        cursor="hand2")
+        link.pack(side="left", padx=(4, 0))
+        link.bind("<Button-1>", lambda _e: self.show_privacy())
         bar = self._footer()
         self._button(bar, action, self.start, primary=True).pack(side="right", padx=(8, 24), pady=14)
         self._button(bar, "Отмена", self.root.destroy).pack(side="right", pady=14)
@@ -311,6 +342,51 @@ class Wizard:
         else:
             tk.Label(bar, text="Бесплатно · без рекламы", bg=C["card"], fg=C["faint"], font=self.f["small"]).pack(
                 side="left", padx=24)
+
+    def show_privacy(self) -> None:
+        """Политика конфиденциальности прямо в установщике (так требуют правила бесплатной подписи кода)."""
+        try:
+            with open(PRIVACY, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            text = "Политика конфиденциальности: https://translator.chilldevs.com/privacy.html"
+        win = tk.Toplevel(self.root)
+        win.title("Политика конфиденциальности")
+        win.configure(bg=C["bg"])
+        w, h = int(560 * self.scale), int(520 * self.scale)
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + 20
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.transient(self.root)
+        try:
+            win.iconbitmap(os.path.join(HERE, "icon.ico"))
+        except tk.TclError:
+            pass
+        win.update_idletasks()
+        dark_title(win)
+        bar = tk.Frame(win, bg=C["card"])
+        bar.pack(side="bottom", fill="x")
+        close = self._button(bar, "Понятно", win.destroy, primary=True)
+        close.pack(side="right", padx=16, pady=10)
+        frame = tk.Frame(win, bg=C["bg"])
+        frame.pack(fill="both", expand=True, padx=(20, 6), pady=(14, 8))
+        scroll = tk.Scrollbar(frame, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        box = tk.Text(frame, wrap="word", bg=C["bg"], fg=C["text"], font=self.f["text"], relief="flat",
+                      highlightthickness=0, padx=4, pady=4, yscrollcommand=scroll.set, cursor="arrow",
+                      spacing1=2, spacing3=2)
+        box.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=box.yview)
+        box.insert("1.0", text)
+        box.tag_add("title", "1.0", "1.end")
+        box.tag_configure("title", font=self.f["h"])
+        box.tag_configure("section", font=self.f["button"], spacing1=8)
+        for number, line in enumerate(text.splitlines(), 1):
+            if line[:2].rstrip(".").isdigit() and line[1:3] == ". ":
+                box.tag_add("section", f"{number}.0", f"{number}.end")
+        box.configure(state="disabled")
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.focus_force()
 
     def _update_hint(self) -> None:
         try:
@@ -345,7 +421,7 @@ class Wizard:
         def work() -> None:
             try:
                 install(folder, self.desktop.get(), self.autostart.get(),
-                        lambda done, total: self.state.update(done=done, total=total))
+                        lambda done, total: self.state.update(done=done, total=total), stats=self.stats.get())
             except Exception as exc:  # noqa: BLE001 — покажем понятной строкой
                 self.state["error"] = exc
             self.state["finished"] = True
@@ -416,6 +492,7 @@ def main() -> None:
     parser.add_argument("--dir", default="")
     parser.add_argument("--no-desktop", action="store_true")
     parser.add_argument("--no-launch", action="store_true")
+    parser.add_argument("--no-stats", action="store_true")
     parser.add_argument("--prepare-dir", default="")
     parser.add_argument("--grant", default="")
     args = parser.parse_args()
@@ -428,7 +505,7 @@ def main() -> None:
     if args.silent:
         folder = args.dir or kit.installed_location() or kit.default_dir()
         try:
-            install(folder, not args.no_desktop, False)
+            install(folder, not args.no_desktop, False, stats=False if args.no_stats else None)
         except Exception as exc:  # noqa: BLE001 — без окна: понятная строка и код ошибки
             sys.stderr.write(f"Установка не выполнена: {exc}\n")
             sys.exit(1)

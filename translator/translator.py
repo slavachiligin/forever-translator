@@ -61,7 +61,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.54"
+APP_VERSION = "1.5.55"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -327,6 +327,17 @@ def load_config() -> dict:
     except (OSError, ValueError) as exc:
         log_error(f"config.json не прочитан: {exc}")
     config.pop("wow_path", None)  # от старой версии, читавшей файл чата
+    choices_path = os.path.join(APP_DIR, "install_choices.json")  # выбор в окне установки (статистика)
+    if os.path.exists(choices_path):
+        try:
+            with open(choices_path, encoding="utf-8") as fh:
+                choices = json.load(fh)
+            if "anonymous_stats" in choices:
+                config["anonymous_stats"] = bool(choices["anonymous_stats"])
+            save_config(config)
+            os.remove(choices_path)
+        except (OSError, ValueError) as exc:
+            log_error(f"install_choices.json: {exc}")
     if str(config.get("update_url", "")).endswith("/forever-translator/latest.json"):
         config["update_url"] = DEFAULT_CONFIG["update_url"]  # переезд на новый канал обновлений
     if not config.get("install_id"):
