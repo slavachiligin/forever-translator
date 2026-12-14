@@ -54,7 +54,6 @@ class TrayMenu:
         self._upd_widgets: dict = {}
         self._upd_job = None
         # раскрывающиеся группы («Свои сообщения») — плавно
-        self._group_anim: str | None = None
         self._group_holders: dict = {}
         root = ui.root
         self.font = ("Segoe UI", 10)
@@ -107,11 +106,13 @@ class TrayMenu:
         except Exception:  # noqa: BLE001
             pass
         win.focus_force()
+        self._precise_timer(True)
         self._fg_at_open = self.h["foreground"]()
         win.after(250, self._watch_foreground)
 
     def close(self) -> None:
         self._stop_upd_anim()
+        self._precise_timer(False)
         self._close_fly()
         if self.is_open():
             self.win.destroy()
@@ -240,18 +241,63 @@ class TrayMenu:
                 self.render_fly()
                 self._place_fly()
 
+    _timer_on = False
+
+    def _precise_timer(self, on: bool) -> None:
+        """Таймер Windows по умолчанию тикает раз в 15,6 мс — кадры анимации то 16, то 31 мс, движение рывками.
+        Пока меню открыто, просим 1 мс (так делают браузеры и плееры), потом возвращаем."""
+        if on == TrayMenu._timer_on:
+            return
+        try:
+            (ctypes.windll.winmm.timeBeginPeriod if on else ctypes.windll.winmm.timeEndPeriod)(1)
+            TrayMenu._timer_on = on
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _animate(self, duration: float, frame, done=None, key: str = "group") -> None:
+        """Анимация по времени, а не по кадрам: опоздавший кадр не замедляет движение. frame(t), t: 0 → 1."""
+        jobs = self.__dict__.setdefault("_anim_jobs", {})
+        if jobs.get(key) is not None:
+            try:
+                self.root.after_cancel(jobs[key])
+            except tk.TclError:
+                pass
+        start = time.perf_counter()
+
+        def tick() -> None:
+            t = min(1.0, (time.perf_counter() - start) / duration)
+            try:
+                frame(t)
+            except tk.TclError:
+                jobs[key] = None
+                return
+            if t < 1.0:
+                jobs[key] = self.root.after(8, tick)
+            else:
+                jobs[key] = None
+                if done:
+                    done()
+
+        tick()
+
+    @staticmethod
+    def _ease(t: float) -> float:
+        return 1 - (1 - t) ** 3  # быстро в начале, мягко в конце
+
     def _toggle_group(self, name: str) -> None:
-        """Раскрывающийся список внутри подменю («Свои сообщения»): выезжает и прячется плавно."""
+        """Раскрывающийся список внутри подменю («Свои сообщения»): выезжает и прячется плавно.
+        Окно меняет размер один раз, а не на каждом кадре (от этого и были рывки): при раскрытии —
+        сразу до полного, при сворачивании — в конце."""
         if name in self.expanded:
             self._animate_group(name, opening=False)
             return
         self.expanded = {name}
-        self._group_anim = name
-        try:
-            self.render_fly()
-        finally:
-            self._group_anim = None
+        self.render_fly()  # группа уже целиком — окно сразу нужного размера
         self._place_fly()
+        holder, _inner = self._group_holders.get(name, (None, None))
+        if holder is not None:
+            holder.pack_propagate(False)
+            holder.configure(height=1)
         self._animate_group(name, opening=True)
 
     def _group_box(self, name: str) -> tk.Frame:
@@ -260,12 +306,9 @@ class TrayMenu:
         inner = tk.Frame(holder, bg=C["bg"])
         inner.pack(fill="x", side="top")
         self._group_holders[name] = (holder, inner)
-        if self._group_anim == name:  # сейчас начнёт раскрываться — сначала свёрнут
-            holder.pack_propagate(False)
-            holder.configure(height=1)
         return inner
 
-    def _animate_group(self, name: str, opening: bool, steps: int = 9) -> None:
+    def _animate_group(self, name: str, opening: bool) -> None:
         holder, inner = self._group_holders.get(name, (None, None))
         if holder is None or not holder.winfo_exists():
             if not opening:
@@ -273,26 +316,23 @@ class TrayMenu:
                 self.render_fly()
                 self._place_fly()
             return
-        holder.update_idletasks()
         full = max(1, inner.winfo_reqheight())
         holder.pack_propagate(False)
 
-        def step(i: int) -> None:
-            if not holder.winfo_exists():
-                return
-            eased = 1 - (1 - i / steps) ** 3
-            holder.configure(height=max(1, round(full * (eased if opening else 1 - eased))))
-            self._place_fly()
-            if i < steps:
-                self.root.after(16, lambda: step(i + 1))
-            elif opening:
-                holder.pack_propagate(True)
+        def frame(t: float) -> None:
+            k = self._ease(t)
+            holder.configure(height=max(1, round(full * (k if opening else 1 - k))))
+
+        def done() -> None:
+            if opening:
+                if holder.winfo_exists():
+                    holder.pack_propagate(True)
             else:
                 self.expanded = set()
                 self.render_fly()
                 self._place_fly()
 
-        step(1)
+        self._animate(0.22 if opening else 0.18, frame, done)
 
     # --- раскладка ---------------------------------------------------------------
 
@@ -830,7 +870,14 @@ class TrayMenu:
         return time.strftime("проверено в %H:%M", time.localtime(checked)) if checked else "ещё не проверялось"
 
     def _update_row(self) -> None:
+        self._upd_box = tk.Frame(self.body, bg=C["bg"])
+        self._upd_box.pack(fill="x")
+        self._fill_upd()
+
+    def _fill_upd(self) -> None:
         self._stop_upd_anim()
+        for child in self._upd_box.winfo_children():
+            child.destroy()
         st = self.upd
         if st["state"] == "idle" and self.ui.tray is not None and getattr(self.ui.tray, "update_label", None):
             version = self.h.get("update_available", lambda: None)()
@@ -840,7 +887,7 @@ class TrayMenu:
         tint = self.UPD_TINT.get(state)
         bg = tint if tint and not st.get("fresh") else C["bg"]
         clickable = state in ("idle", "latest", "error", "available")
-        row = tk.Frame(self.body, bg=bg, cursor="hand2" if clickable else "")
+        row = tk.Frame(self._upd_box, bg=bg, cursor="hand2" if clickable else "")
         row.pack(fill="x")
         inner = tk.Frame(row, bg=bg)
         inner.pack(fill="x", padx=14, pady=6)
@@ -879,14 +926,14 @@ class TrayMenu:
         for w in widgets + ([pill] if pill else []):
             w.bind("<Enter>", lambda _e: self._hover_away(), add="+")
         if state in ("checking", "downloading"):
-            self._spin(90)
+            self._spin()
         elif st.get("fresh"):
             st["fresh"] = False
             self._reveal(state, tint)
         else:
             self._draw_upd_icon(state, 1.0)
             if pill is not None:
-                self._pulse(0)
+                self._pulse()
 
     def _paint_upd_bg(self, color: str) -> None:
         for key in ("row", "inner", "icon", "title", "hint"):
@@ -951,34 +998,39 @@ class TrayMenu:
             c.create_polygon(x - 3.2 * k, y - 3.2 * k, x + 2.6 * k, y - 0.2 * k, x - 2.4 * k, y + 3.4 * k,
                              fill=C["muted"], outline="")
 
-    def _spin(self, angle: float) -> None:
+    def _spin(self, start: float | None = None) -> None:
+        """Крутилка: угол — от времени (оборот за 0,9 с), поэтому вращение ровное, даже если кадр опоздал."""
         if self._upd_widgets.get("state") not in ("checking", "downloading"):
             return
+        start = time.perf_counter() if start is None else start
+        angle = (90 - (time.perf_counter() - start) * 400) % 360
         self._draw_upd_icon(self._upd_widgets["state"], angle=angle)
-        self._upd_after(28, lambda: self._spin((angle - 14) % 360))
+        self._upd_after(12, lambda: self._spin(start))
 
-    def _reveal(self, state: str, tint: str | None, frames: int = 18) -> None:
-        def step(i: int) -> None:
-            t = i / frames
-            eased = 1 - (1 - t) ** 3
-            self._draw_upd_icon(state, eased)
-            if tint:  # подсветка строки: вспыхивает и чуть успокаивается
-                glow = min(1.0, t * 2.2)
-                self._paint_upd_bg(self._blend(C["bg"], tint, glow))
-            if i < frames:
-                self._upd_after(22, lambda: step(i + 1))
+    def _reveal(self, state: str, tint: str | None, duration: float = 0.42) -> None:
+        start = time.perf_counter()
+
+        def step() -> None:
+            t = min(1.0, (time.perf_counter() - start) / duration)
+            self._draw_upd_icon(state, self._ease(t))
+            if tint:  # подсветка строки плавно разгорается
+                self._paint_upd_bg(self._blend(C["bg"], tint, self._ease(min(1.0, t * 1.6))))
+            if t < 1.0:
+                self._upd_after(8, step)
             elif self._upd_widgets.get("pill") is not None:
-                self._pulse(0)
+                self._pulse()
 
-        step(1)
+        step()
 
-    def _pulse(self, phase: float) -> None:
+    def _pulse(self, start: float | None = None) -> None:
+        """Кнопка «Обновить» мягко «дышит»: период 1,6 с."""
         pill = self._upd_widgets.get("pill")
         if pill is None or not pill.winfo_exists():
             return
-        t = (math.sin(phase) + 1) / 2
+        start = time.perf_counter() if start is None else start
+        t = (math.sin((time.perf_counter() - start) * math.tau / 1.6 - math.pi / 2) + 1) / 2
         pill.configure(bg=self._blend(C["accent"], "#a08bff", t * 0.7))
-        self._upd_after(50, lambda: self._pulse(phase + 0.18))
+        self._upd_after(16, lambda: self._pulse(start))
 
     def _start_update_check(self) -> None:
         self.upd = {"state": "checking", "started": time.time()}
@@ -1017,12 +1069,22 @@ class TrayMenu:
         self.root.after(wait, apply)
 
     def _rerender_main(self) -> None:
+        """Сменилось состояние проверки — перерисовываем только строку обновлений, а не всё меню
+        (от этого оно мигало). Размер окна трогаем, только если строка не влезла."""
         if not self.is_open():
             return
-        self.render()
-        self._place()
-        if self._fly_open():
-            self._place_fly()
+        box = getattr(self, "_upd_box", None)
+        if box is None or not box.winfo_exists():
+            self.render()
+            self._place()
+            return
+        self._fill_upd()
+        self.win.update_idletasks()
+        if (self.win.winfo_reqwidth() > self.win.winfo_width()
+                or self.win.winfo_reqheight() != self.win.winfo_height()):
+            self._place()
+            if self._fly_open():
+                self._place_fly()
 
     def _bind(self, widgets, normal: str, hover: str, action, danger_label=None) -> None:
         def paint(color, fg=None):
