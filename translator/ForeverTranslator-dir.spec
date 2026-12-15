@@ -5,7 +5,6 @@ from PyInstaller.utils.hooks import collect_all
 
 _HERE = SPECPATH.replace('\\', '/')  # папка translator: сборка работает из любой папки и в CI
 from PyInstaller.utils.win32 import versioninfo as vi
-from PyInstaller.utils.win32 import winmanifest
 
 # Сведения о файле (Свойства → Подробно): программа без издателя и версии чаще вызывает
 # ложную тревогу у антивирусов («файл содержит вирус или потенциально нежелательную программу»).
@@ -29,12 +28,6 @@ VERSION_INFO = vi.VSVersionInfo(
         vi.VarFileInfo([vi.VarStruct('Translation', [0x0419, 1200])]),
     ],
 )
-
-# Масштаб экрана: тот же режим (system), что main() включает после запуска через SetProcessDpiAwareness(1).
-# В самом exe его видит проверка Microsoft Store; координаты окон от этого не меняются.
-_DPI = b'<dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>'
-MANIFEST = winmanifest._DEFAULT_MANIFEST_XML.replace(b'<windowsSettings>', b'<windowsSettings>' + _DPI).decode('utf-8')
-assert 'dpiAware' in MANIFEST
 
 datas = [(_HERE + '/icon.ico', '.'),
          (_HERE + '/icon_64.png', '.')]  # значок в меню у часов
@@ -104,7 +97,6 @@ exe = EXE(
     entitlements_file=None,
     icon=[_HERE + '/icon.ico'],
     version=VERSION_INFO,
-    manifest=MANIFEST,
 )
 
 coll = COLLECT(
