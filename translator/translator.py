@@ -47,8 +47,10 @@ import installkit  # noqa: E402
 import updsign  # noqa: E402
 import gemini  # noqa: E402
 import slang  # noqa: E402
+import storepkg  # noqa: E402
 import clipimage  # noqa: E402
 import traymenu  # noqa: E402
+import welcome  # noqa: E402
 import wowslang  # noqa: E402
 
 # В собранном .exe настройки и журналы лежат рядом с самим .exe.
@@ -56,11 +58,15 @@ if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
 else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
-ERROR_LOG_PATH = os.path.join(APP_DIR, "translator.log")
-DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
-DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
-ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
+# Версия из Microsoft Store: папка программы только для чтения, обновляет её магазин (см. storepkg.py).
+STORE_PACKAGE = storepkg.package_family_name()
+STORE = STORE_PACKAGE is not None
+DATA_DIR = storepkg.data_dir(STORE_PACKAGE) if STORE else APP_DIR
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+ERROR_LOG_PATH = os.path.join(DATA_DIR, "translator.log")
+DEBUG_IMAGE_PATH = os.path.join(DATA_DIR, "last_capture.png")
+DEBUG_TEXT_PATH = os.path.join(DATA_DIR, "last_ocr.txt")
+ACTIVITY_LOG_PATH = os.path.join(DATA_DIR, "activity.log")
 
 APP_VERSION = "1.5.57"
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -315,8 +321,26 @@ LEGACY_HOTKEYS = {"hotkey": "ctrl+shift+t", "setup_hotkey": "ctrl+shift+y", "tog
                   "history_hotkey": "ctrl+shift+h"}
 
 
+# В версии из магазина новичку мат по умолчанию переводится мягко, статистика — только с согласия.
+STORE_DEFAULTS = {"profanity": False, "anonymous_stats": False}
+
+
+def import_site_settings() -> None:
+    """Первый запуск версии из магазина: забираем настройки версии с сайта, если она стоит."""
+    source = os.path.join(installkit.installed_location() or "", "config.json")
+    if os.path.exists(CONFIG_PATH) or not os.path.isabs(source) or not os.path.exists(source):
+        return
+    try:
+        shutil.copyfile(source, CONFIG_PATH)
+    except OSError as exc:
+        log_error(f"настройки версии с сайта не перенеслись: {exc!r}")
+
+
 def load_config() -> dict:
     config = dict(DEFAULT_CONFIG)
+    if STORE:
+        config.update(STORE_DEFAULTS)
+        import_site_settings()
     try:
         with open(CONFIG_PATH, encoding="utf-8") as fh:
             saved = json.load(fh)
@@ -694,10 +718,13 @@ def autostart_value() -> str | None:
 
 
 def autostart_enabled() -> bool:
-    return autostart_value() is not None
+    return storepkg.startup_enabled() if STORE else autostart_value() is not None
 
 
 def set_autostart(enabled: bool) -> None:
+    if STORE:
+        storepkg.set_startup(enabled)
+        return
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         if enabled:
@@ -961,10 +988,11 @@ class TrayIcon(threading.Thread):
                            "Переводить сообщения аддонов («LFG Forever: …»)")
         user32.AppendMenuW(menu, 0x8 if self.skip_yells else 0, self.MENU_YELLS,
                            "Не переводить крики (красные «… кричит: …»)")
-        user32.AppendMenuW(menu, 0, self.MENU_UPDATE,
-                           f"★ {self.update_label}" if self.update_label else f"Проверить обновления (у тебя {APP_VERSION})")
-        user32.AppendMenuW(menu, 0x8 if self.auto_update else 0, self.MENU_AUTO_UPDATE,  # 0x8 — галочка
-                           "Обновлять автоматически")
+        if not STORE:  # версию из магазина обновляет магазин
+            user32.AppendMenuW(menu, 0, self.MENU_UPDATE, f"★ {self.update_label}" if self.update_label
+                               else f"Проверить обновления (у тебя {APP_VERSION})")
+            user32.AppendMenuW(menu, 0x8 if self.auto_update else 0, self.MENU_AUTO_UPDATE,  # 0x8 — галочка
+                               "Обновлять автоматически")
         user32.AppendMenuW(menu, 0x8 if autostart_enabled() else 0, self.MENU_AUTOSTART,
                            "Запускать вместе с Windows")
         user32.AppendMenuW(menu, 0x800, 0, None)  # разделитель
@@ -1176,7 +1204,7 @@ class Engine:
             return
         sent = self.translated_count
         url = (base[: -len("version.json")] + "ping?" +
-               urllib.parse.urlencode({"id": install_id, "v": APP_VERSION + ("" if FROZEN else "-src"), "n": sent}))
+               urllib.parse.urlencode({"id": install_id, "v": APP_VERSION + ("-store" if STORE else "" if FROZEN else "-src"), "n": sent}))
         core.http_get(url, 15)
         self.translated_count -= sent
 
@@ -1868,7 +1896,7 @@ def _old_files() -> list[str]:
 
 def remove_old_executables(attempts: int = 180) -> None:
     """Удаляет файлы, отложенные прошлым обновлением (старый процесс может ещё пару секунд их держать)."""
-    if not FROZEN:
+    if not FROZEN or STORE:
         return
 
     def work() -> None:
@@ -2612,6 +2640,7 @@ def build_feedback(config: dict, text: str, contact: str, attach: bool,
     system = {
         "windows": platform.platform(),
         "exe": FROZEN,
+        "store": STORE,
         "mode": config.get("mode"),
         "in_onedrive": "onedrive" in APP_DIR.lower(),
         "chat_region": config.get("chat_region"),
@@ -2627,7 +2656,7 @@ def build_feedback(config: dict, text: str, contact: str, attach: bool,
     attachments = {}
     if attach:
         for name, limit in FEEDBACK_FILES:
-            path = os.path.join(APP_DIR, name)
+            path = os.path.join(DATA_DIR, name)
             if not os.path.exists(path):
                 continue
             if name.endswith(".png") and os.path.getsize(path) > limit:
@@ -3097,6 +3126,7 @@ class BaseUI:
                     "hotkey_label": hotkey_label, "autostart_enabled": autostart_enabled, "own_modes": OWN_MODES,
                     "providers": core.PROVIDERS, "provider_order": core.DEFAULT_PROVIDER_ORDER,
                     "frame_hwnd": frame_hwnd, "icon_path": resource_path("icon_64.png"), "version": APP_VERSION,
+                    "store": STORE, "store_updates_url": storepkg.STORE_UPDATES_URL,
                     "last_update_check": lambda: self.updater.last_checked,
                     "menu_state": lambda on: setattr(self.engine, "menu_open", on),
                     "log": log_activity,
@@ -3180,6 +3210,16 @@ class BaseUI:
             self.tray.deepl_key = str(self.config.get("deepl_key", ""))
         self.show_notice(text)
 
+    def revoke_consent(self) -> None:
+        """Версия из магазина: больше ничего не отправлять. Без согласия программа не работает — закрываемся."""
+        self.config["store_consent"] = False
+        self.config["anonymous_stats"] = False
+        save_config(self.config)
+        self.set_translation(False)
+        message_box("Согласие отозвано: программа закроется и больше ничего не отправит.\n\n"
+                    "Если запустишь её снова, она спросит согласие заново.")
+        self.close()
+
     def toggle_autostart(self) -> None:
         try:
             enable = not autostart_enabled()
@@ -3221,7 +3261,7 @@ class BaseUI:
     def schedule_update_checks(self) -> None:
         """Полная проверка при запуске (через 8 с), потом раз в ~10 минут — лёгкая (version.json).
         Интервал слегка случайный, чтобы программы у всех не стучались на сервер одновременно."""
-        if not (FROZEN and self.config.get("check_updates_on_start", True)):
+        if STORE or not (FROZEN and self.config.get("check_updates_on_start", True)):
             return
 
         def first() -> None:
@@ -3510,6 +3550,8 @@ class BaseUI:
                 save_config(self.config)
                 self.show_notice("Анонимная статистика включена — спасибо!" if self.config["anonymous_stats"]
                                  else "Анонимная статистика выключена: программа ничего не отправляет")
+            elif event[1] == "revoke_consent":
+                self.revoke_consent()
             elif event[1] == "toggle_yells":
                 self.config["skip_yells"] = not self.config.get("skip_yells", True)
                 save_config(self.config)
@@ -4595,7 +4637,17 @@ def run_selftest() -> None:
     except Exception as exc:
         report.append(f"контрольные суммы для обновлений: ОШИБКА {exc!r}")
     report.append(f"версия: {APP_VERSION}")
-    with open(os.path.join(APP_DIR, "selftest.txt"), "w", encoding="utf-8") as fh:
+    if STORE:
+        report.append(f"пакет магазина: {STORE_PACKAGE}; данные: {DATA_DIR}")
+        try:
+            before = storepkg.startup_enabled()
+            set_autostart(not before)
+            changed = storepkg.startup_enabled() != before
+            set_autostart(before)
+            report.append(f"автозапуск пакета: {'ок' if changed else 'ОШИБКА — не переключился'}")
+        except OSError as exc:
+            report.append(f"автозапуск пакета: ОШИБКА {exc!r}")
+    with open(os.path.join(DATA_DIR, "selftest.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(report) + "\n")
 
 
@@ -4632,8 +4684,11 @@ def quit_running_copy(only_dir: str | None = None) -> None:
 def run_uninstall(quiet: bool = False) -> None:
     """«Удалить» в Параметрах Windows: закрыть программу, убрать ярлыки, автозапуск, запись в «Приложениях»
     и папку установки. Настройки (ключи, рамки) по желанию остаются в %APPDATA% на случай переустановки."""
-    if not installkit.looks_like_install(APP_DIR):
-        if not quiet:
+    if STORE or not installkit.looks_like_install(APP_DIR):
+        if STORE and not quiet:
+            message_box("Эта копия установлена из Microsoft Store.\n\nУдалить её: Пуск → Forever Translator → "
+                        "правая кнопка мыши → «Удалить».")
+        elif not quiet:
             message_box("Эта копия Forever Translator не установлена через установщик.\n\n"
                         "Чтобы удалить её, закрой программу (значок FT у часов → «Выход») и удали папку:\n" + APP_DIR)
         return
@@ -4695,6 +4750,30 @@ def run_uninstall(quiet: bool = False) -> None:
                                                    if keep["value"] else ""))
 
 
+def ask_store_consent(config: dict) -> bool:
+    """Первый запуск версии из магазина: что делает программа, что отправляет, живой пример."""
+    translator = core.Translator(translate_fn=core.ProviderChain())
+
+    def translate(text: str, target: str) -> tuple[str, str | None]:
+        result = translator.translate(text, target)
+        return result.translated, result.error
+
+    root = tk.Tk()
+    apply_theme(root)
+    install_layout_shortcuts(root)
+    try:
+        root.iconbitmap(default=resource_path("icon.ico"))
+    except tk.TclError:
+        pass
+    accepted, stats = welcome.ask(root, {
+        "colors": COLORS, "translate": translate, "open_url": open_url,
+        "hotkeys": [hotkey_label(config[key]) for key in ("hotkey", "setup_hotkey", "toggle_hotkey")]})
+    if accepted:
+        config["store_consent"], config["anonymous_stats"] = True, stats
+        save_config(config)
+    return accepted
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Переводчик чата WoW Forever")
     parser.add_argument("--mode", choices=["overlay", "window"], help="вид окна (по умолчанию — из config.json)")
@@ -4730,8 +4809,9 @@ def main() -> None:
                     "→ «Выход».")
         return
     remove_old_executables()
-    refresh_autostart()
-    if FROZEN:
+    if not STORE:
+        refresh_autostart()
+    if FROZEN and not STORE:
         installkit.set_display_version(APP_DIR, APP_VERSION)  # обновилась сама — новая версия и в «Приложениях»
 
     try:
@@ -4741,6 +4821,9 @@ def main() -> None:
 
     config = load_config()
     save_config(config)
+    if STORE and not config.get("store_consent"):
+        if not ask_store_consent(config):
+            return
 
     events: queue.Queue = queue.Queue()
     engine = Engine(config, events)

@@ -1,0 +1,7 @@
+{
+  "_": "Временные значения для проверочной сборки. Настоящие — из Partner Center → Product identity, после регистрации названия.",
+  "Name": "ForeverTranslator.Test",
+  "Publisher": "CN=ForeverTranslatorTest",
+  "PublisherDisplayName": "Forever Translator",
+  "DisplayName": "Forever Translator"
+}

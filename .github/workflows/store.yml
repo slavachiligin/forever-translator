@@ -1,0 +1,54 @@
+name: store
+
+# Пакет MSIX для Microsoft Store: сборка, установка и проверка на одноразовой машине.
+on:
+  push:
+    branches: [microsoft-store]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  msix:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12.10"
+          cache: pip
+
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Test and build the program
+        shell: pwsh
+        run: ./build.ps1 -CI
+
+      - name: Build MSIX
+        shell: powershell
+        run: ./store/build_msix.ps1
+
+      - name: Install and run the package
+        shell: powershell
+        run: ./store/test_msix.ps1
+
+      - name: Windows App Certification Kit
+        if: success() || failure()
+        shell: powershell
+        timeout-minutes: 25
+        run: ./store/certify_msix.ps1
+
+      - name: Upload package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ForeverTranslator-store
+          path: |
+            dist/ForeverTranslator.msix
+            dist/store-test/

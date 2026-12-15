@@ -3,7 +3,9 @@
 Тест с живым Google запускается, только если задать FT_ONLINE=1.
 """
 
+import json
 import os
+import tempfile
 import unittest
 
 import core
@@ -1104,6 +1106,70 @@ class GameTermsTest(unittest.TestCase):
             protected, kept = wowslang.protect_incoming(text)
             self.assertIn(word, kept, text)
             self.assertIn("(", wowslang.annotate(text, text))
+
+
+class StorePackageTest(unittest.TestCase):
+    """Версия из Microsoft Store: свои умолчания, перенос настроек версии с сайта, без своего обновления."""
+
+    def _store(self, folder, site=None):
+        import translator as t
+        from unittest import mock
+        return mock.patch.multiple(t, STORE=True, CONFIG_PATH=os.path.join(folder, "config.json"),
+                                   APP_DIR=folder), mock.patch.object(t.installkit, "installed_location",
+                                                                      return_value=site)
+
+    def test_normal_run_is_not_a_package(self):
+        import storepkg
+        import translator as t
+        self.assertIsNone(storepkg.package_family_name())
+        self.assertFalse(t.STORE)
+        self.assertEqual(t.DATA_DIR, t.APP_DIR)  # у версии с сайта настройки остаются рядом с программой
+
+    def test_startup_task_outside_package_is_an_error_not_a_crash(self):
+        import storepkg
+        self.assertFalse(storepkg.startup_enabled())
+        with self.assertRaises(OSError):
+            storepkg.set_startup(True)
+
+    def test_startup_disabled_in_windows_is_explained(self):
+        import storepkg
+        from unittest import mock
+        with mock.patch.object(storepkg, "_with_task", return_value=storepkg.DISABLED_BY_USER):
+            with self.assertRaisesRegex(OSError, "Автозагрузка"):
+                storepkg.set_startup(True)
+            storepkg.set_startup(False)
+
+    def test_new_user_defaults(self):
+        import translator as t
+        with tempfile.TemporaryDirectory() as folder:
+            first, second = self._store(folder)
+            with first, second:
+                config = t.load_config()
+            self.assertFalse(config["anonymous_stats"])
+            self.assertFalse(config["profanity"])
+            self.assertFalse(config.get("store_consent", False))
+            self.assertEqual(config["hotkey"], t.DEFAULT_CONFIG["hotkey"])
+
+    def test_site_settings_are_imported_once(self):
+        import translator as t
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as site:
+            source = os.path.join(site, "config.json")
+            with open(source, "w", encoding="utf-8") as fh:
+                json.dump({"hotkey": "f9", "overlay_font_size": 17, "install_id": "a" * 32}, fh)
+            first, second = self._store(folder, site)
+            with first, second:
+                config = t.load_config()
+                self.assertEqual((config["hotkey"], config["overlay_font_size"]), ("f9", 17))
+                t.save_config({**config, "hotkey": "f10"})
+                self.assertEqual(t.load_config()["hotkey"], "f10")  # второй раз не перетираем
+            self.assertEqual(json.load(open(source, encoding="utf-8"))["hotkey"], "f9")
+
+    def test_manifest_matches_program(self):
+        import storepkg
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        manifest = open(os.path.join(root, "store", "AppxManifest.template.xml"), encoding="utf-8").read()
+        self.assertIn(f'TaskId="{storepkg.STARTUP_TASK_ID}"', manifest)
+        self.assertIn('Enabled="false"', manifest)
 
 
 if __name__ == "__main__":

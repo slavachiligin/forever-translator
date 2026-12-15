@@ -712,7 +712,11 @@ class TrayMenu:
         self._anchor_rows["settings"] = self._row(
             "Ещё настройки", chevron=arrow, selected=self.fly_page == "settings", action=lambda: self._go("settings"),
             on_hover=lambda: self._hover_open("settings"))
-        self._update_row()
+        if self.h.get("store"):
+            self._row("Обновления", hint=f"{self.h['version']} · Microsoft Store", on_hover=away,
+                      action=lambda: self.h["open_url"](self.h["store_updates_url"]))
+        else:
+            self._update_row()
         self._row("Сообщить о проблеме…", action=lambda: self._do("feedback", close=True), on_hover=away)
         tk.Frame(self.body, bg=C["border"], height=1).pack(fill="x", pady=(6, 0))
         self._row("Выход", danger=True, action=lambda: self._do("exit", close=True), on_hover=away)
@@ -774,12 +778,15 @@ class TrayMenu:
         self._row("История при наведении мыши", switch=cfg.get("reveal_on_hover", True),
                   action=lambda: self._do("toggle_reveal_hover"))
         self._section("Программа")
-        self._row("Обновлять автоматически", switch=cfg.get("auto_update", True),
-                  action=lambda: self._do("toggle_auto_update"))
+        if not h.get("store"):
+            self._row("Обновлять автоматически", switch=cfg.get("auto_update", True),
+                      action=lambda: self._do("toggle_auto_update"))
         self._row("Запускать вместе с Windows", switch=h["autostart_enabled"](),
                   action=lambda: self._do("toggle_autostart"))
         self._row("Анонимная статистика", switch=cfg.get("anonymous_stats", True), hint="без ников и чата",
                   action=lambda: self._do("toggle_stats"))
+        if h.get("store"):
+            self._row("Отозвать согласие на отправку текста…", action=lambda: self._do("revoke_consent", close=True))
 
     # --- подменю-формы: горячие клавиши, ключи ------------------------------------
 
