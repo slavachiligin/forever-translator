@@ -31,7 +31,9 @@ shorthand makes sense. When you want to answer, type in your own language: the r
 language of the person you are talking to and placed on the clipboard together with the right channel
 command (`/p`, `/ra`, `/w Name`) — you paste it and press Enter yourself.
 
-The interface is currently in Russian; chat translation works for 20+ languages.
+> **Early version.** For now it is made for Russian-speaking players: chat is translated **into Russian only**,
+> and the interface is in Russian. Messages in 20+ languages are understood. Expect occasional bugs — please
+> [report them](https://github.com/slavachiligin/forever-translator/issues).
 
 ## Features
 
