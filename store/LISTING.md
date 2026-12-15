@@ -9,6 +9,8 @@ Forever Translator
 ## Описание (русский)
 Для работы нужна установленная игра World of Warcraft (в комплект не входит) и подключение к интернету.
 
+Это ранняя версия. Всё описанное ниже работает, но переводит чат она пока только на русский язык, и возможны отдельные ошибки.
+
 Forever Translator показывает перевод иностранных сообщений поверх чата игры и помогает ответить на языке собеседника.
 
 • Язык сообщения определяется сам: английский, испанский, немецкий, французский, португальский, польский и десятки других.
@@ -24,7 +26,7 @@ Forever Translator показывает перевод иностранных с
 Программа сделана игроком, не связана с Blizzard Entertainment и не одобрена ею. World of Warcraft — товарный знак Blizzard Entertainment, Inc.
 
 ## Короткое описание
-Перевод чата World of Warcraft поверх игры и ответы на языке собеседника. Нужна игра World of Warcraft.
+Перевод чата World of Warcraft на русский поверх игры и ответы на языке собеседника. Ранняя версия, пока только для русскоязычных игроков. Нужна игра World of Warcraft.
 
 ## Поисковые слова (без названий чужих продуктов — правило 10.1.3)
 переводчик чата; перевод чата; игровой чат; оверлей; translator; chat translator; overlay
@@ -63,7 +65,8 @@ The app translates the chat of the PC game World of Warcraft. You do not need th
 4. To see the first-run windows again: menu → "Ещё настройки" ("More settings") → "Отозвать согласие на отправку
    текста…" ("Withdraw consent"), then start the app again.
 
-The user interface is in Russian. No account is needed. An internet connection is required for translation.
+This is an early release for Russian-speaking players: the user interface is in Russian and chat is translated into
+Russian only. All described features are fully functional. No account is needed. An internet connection is required for translation.
 Generative AI (Google Gemini) is optional, off by default and works only with the user's own API key. Updates are
 delivered only by the Store; the app's own updater is disabled in this package.
 
