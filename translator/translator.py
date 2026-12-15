@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.58"
+APP_VERSION = "1.5.59"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -114,6 +114,7 @@ DEFAULT_CONFIG = {
     "ocr_engine": "auto",
     "save_debug_capture": True,
     "overlay_geometry": "",
+    "input_geometry": "",  # своё место строки ответа; пусто — внизу окна переводов и ездит вместе с ним
     "overlay_font_size": 12,
     "fade_seconds": 30,
     "show_original": False,
@@ -480,8 +481,9 @@ class _MonitorInfo(ctypes.Structure):
                 ("dwFlags", wintypes.DWORD)]
 
 
-def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int]:
-    """Рабочая область (без панели задач) монитора, на котором точка x, y: left, top, right, bottom."""
+def monitor_work_area(x: int, y: int, whole: bool = False) -> tuple[int, int, int, int]:
+    """Рабочая область (без панели задач; whole — вместе с ней) монитора, на котором точка x, y или
+    ближайшего к ней: left, top, right, bottom."""
     try:
         user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
         user32.MonitorFromPoint.restype = wintypes.HANDLE
@@ -490,7 +492,7 @@ def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int]:
         info = _MonitorInfo()
         info.cbSize = ctypes.sizeof(info)
         if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-            work = info.rcWork
+            work = info.rcMonitor if whole else info.rcWork
             if work.right > work.left and work.bottom > work.top:
                 return work.left, work.top, work.right, work.bottom
     except Exception:  # noqa: BLE001
@@ -557,9 +559,12 @@ class DragMover:
                "sw": ("◣", "size_ne_sw"), "se": ("◢", "size_nw_se")}
 
     def __init__(self, win: tk.Misc, handles: list[tk.Misc], grips: dict[str, tk.Misc] | None = None,
-                 min_size: tuple[int, int] = (160, 60)):
+                 min_size: tuple[int, int] = (160, 60), on_moved=None, slack: int = 0):
         self.win = win
         self.min_size = min_size
+        self.on_moved = on_moved  # вызывается при каждом сдвиге мышью
+        self.slack = slack        # на столько точек мышь может дрогнуть при щелчке — это ещё не перетаскивание
+        self._moving = False
         self._mode = "move"
         self._start = (0, 0, 0, 0, 0, 0)
         for handle in handles:
@@ -591,6 +596,7 @@ class DragMover:
 
     def _press(self, event, mode: str) -> str:
         self._mode = mode
+        self._moving = False
         self._start = (event.x_root, event.y_root, *window_rect(self.win))
         # «break»: событие не должно дойти до привязок самого окна (иначе растягивание
         # заодно двигает окно — так и был баг с уехавшим левым верхним углом).
@@ -599,6 +605,11 @@ class DragMover:
     def _drag(self, event) -> str:
         sx, sy, x, y, w, h = self._start
         dx, dy = event.x_root - sx, event.y_root - sy
+        if not self._moving and max(abs(dx), abs(dy)) < self.slack:
+            return "break"
+        self._moving = True
+        if self.on_moved is not None:
+            self.on_moved()
         if self._mode == "move":
             self.win.geometry(f"+{x + dx}+{y + dy}")
             return "break"
@@ -615,6 +626,23 @@ class DragMover:
             bottom = max(bottom + dy, top + min_h)
         self.win.geometry(f"{right - left}x{bottom - top}+{left}+{top}")
         return "break"
+
+
+def input_row_rect(own: tuple[int, int, int, int] | None, overlay: tuple[int, int, int, int], height: int,
+                   screen: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Где показать строку ответа высотой height: (x, y, ширина, высота).
+
+    own — место, куда её утащили в настройке (None — не трогали: внизу окна переводов overlay, во всю ширину).
+    Низ строки стоит на месте, список языков раскрывается вверх. screen — монитор: left, top, right, bottom."""
+    x, y, w, h = own or overlay
+    bottom = y + h
+    left, top, right, low = screen
+    if own and not (left <= x + w // 2 < right and top <= y + h // 2 < low):
+        # монитора, где она стояла, больше нет — возвращаем строку на ближайший
+        w = min(w, right - left)
+        x = min(max(x, left), right - w)
+        bottom = min(max(bottom, top + height), low)
+    return x, max(top, bottom - height), w, height
 
 
 def intersect(a: tuple[int, int, int, int] | None, b: tuple[int, int, int, int] | None):
@@ -1146,6 +1174,7 @@ class Engine:
         # Где на экране окно программы: если оно видно на снимках, это место
         # закрашивается перед распознаванием, чтобы не читать свои же переводы.
         self.own_window_rect: tuple[int, int, int, int] | None = None
+        self.reply_row_rect: tuple[int, int, int, int] | None = None  # открытая строка ответа на своём месте
         self._sent_lock = threading.Lock()
         # (ключ ушедшего перевода, что ты написал, язык, когда, что ушло в чат)
         self._sent: deque = deque(maxlen=30)
@@ -1520,9 +1549,14 @@ class Engine:
                 continue  # ты не в WoW — на месте чата другое окно, читать нечего
             try:
                 frame = ocr.grab(region)
-                overlap = intersect(region, self.own_window_rect) if self.config["show_in_screenshots"] else None
-                if overlap:
-                    frame.fill_rect(overlap[0] - region[0], overlap[1] - region[1], overlap[2], overlap[3])
+                if self.config["show_in_screenshots"]:
+                    row = intersect(region, self.reply_row_rect)
+                    if row and row[3] > ROW_OVER_CHAT:
+                        self._resume_grace = 3  # закроют строку — пришедшее за это время покажем как новое
+                        continue  # строка ответа закрыла сообщения: обрезанные прочитались бы как новые
+                    for overlap in (intersect(region, self.own_window_rect), row):
+                        if overlap:
+                            frame.fill_rect(overlap[0] - region[0], overlap[1] - region[1], overlap[2], overlap[3])
                 engine_before = reader.engine_name
                 started = time.perf_counter()
                 try:
@@ -3283,9 +3317,16 @@ class BaseUI:
         r = self.root
         return (r.winfo_rootx(), r.winfo_rooty(), r.winfo_width(), r.winfo_height())
 
+    def _reply_row_rect(self) -> tuple[int, int, int, int] | None:
+        return None
+
+    def own_hwnds(self) -> set[int]:
+        return {self.hwnd()}
+
     def _track_window(self) -> None:
         try:
             self.engine.own_window_rect = self._window_rect()
+            self.engine.reply_row_rect = self._reply_row_rect()
         except tk.TclError:
             pass
         self.root.after(500, self._track_window)
@@ -3464,12 +3505,12 @@ class BaseUI:
         elif kind == "hotkey":
             if event[1] == "reply":
                 previous = event[2]
-                if previous and previous != self.hwnd():
+                if previous and previous not in self.own_hwnds():
                     self.prev_hwnd = previous
                 self.toggle_input()  # второе нажатие закрывает поле ввода, как Esc
             elif event[1] == "setup":
                 previous = event[2]
-                if previous and previous != self.hwnd() and not self.setup_mode:
+                if previous and previous not in self.own_hwnds() and not self.setup_mode:
                     self.setup_prev_hwnd = previous  # куда вернуть фокус после настройки
                 self.toggle_setup()
             elif event[1] == "history":
@@ -3630,6 +3671,7 @@ class BaseUI:
 
 KEY_COLOR = "#010203"  # этот цвет Windows делает полностью прозрачным
 MIRROR_EMPTY_GRACE = 2.5  # сек: столько держим переводы, если в чате вдруг ничего не видно
+ROW_OVER_CHAT = 24  # строка ответа заходит на чат не больше чем на строчку — остальной чат читаем дальше
 REVEAL_SECONDS = 20.0  # сколько показываются прошлые переводы по горячей клавише
 HOVER_LINGER = 0.25    # сек: мышь ушла с чата — прошлые переводы прячутся сразу (≈ один кадр)
 OUTLINE_OFFSETS = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
@@ -3770,10 +3812,11 @@ class OverlayUI(BaseUI):
 
         self.canvas = tk.Canvas(root, bg=KEY_COLOR, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda _e: self.redraw())
+        self.canvas.bind("<Configure>", lambda _e: self._on_overlay_resized())
 
         self._build_input()
         self._build_setup_controls()
+        root.bind("<Configure>", self._on_overlay_moved, add="+")
 
         root.update_idletasks()
         set_click_through(self.hwnd(), True)
@@ -3803,7 +3846,7 @@ class OverlayUI(BaseUI):
             self.root.deiconify()
             self.root.attributes("-topmost", True)
             self.root.lift()
-            set_click_through(self.hwnd(), not (self.setup_mode or self.input_open))
+            set_click_through(self.hwnd(), not self.setup_mode)
         else:
             self.root.withdraw()
 
@@ -3830,8 +3873,20 @@ class OverlayUI(BaseUI):
     # --- поле ввода ответа -------------------------------------------------
 
     def _build_input(self) -> None:
+        """Строка ответа — отдельное окошко: обычно стоит внизу окна переводов, но в настройке
+        её можно утащить в любое место экрана (например, к строке ввода самой игры)."""
         c = COLORS
-        self.input_frame = tk.Frame(self.root, bg=c["bg"], padx=6, pady=4)
+        self.input_own = parse_geometry(self.config.get("input_geometry", ""))  # None — внизу окна переводов
+        self.input_win = tk.Toplevel(self.root)
+        self.input_win.withdraw()
+        self.input_win.overrideredirect(True)
+        self.input_win.attributes("-topmost", True)
+        self.input_win.configure(bg=c["bg"])
+        # Alt+F4 в строке ответа закрывает только её
+        self.input_win.protocol("WM_DELETE_WINDOW", lambda: self.toggle_setup() if self.setup_mode
+                                else self.close_input(return_focus=True))
+        self.input_frame = tk.Frame(self.input_win, bg=c["bg"], padx=6, pady=4)
+        self.input_frame.pack(fill="both", expand=True)
         self.input_hint = tk.Label(self.input_frame, bg=c["bg"], fg=c["muted"], font=self.ui_font, anchor="w")
         self.input_hint.pack(fill="x")
         # Список языков — раскрывается кнопкой слева от поля (в этом же окне, фокус не уходит)
@@ -3852,6 +3907,51 @@ class OverlayUI(BaseUI):
         self.entry.bind("<Tab>", self._on_tab)
         self.bind_history_keys(self.entry)
         self.entry.bind("<FocusOut>", lambda _e: self.root.after(300, self._check_focus_lost))
+
+    def _place_input(self) -> None:
+        """Ставит строку ответа на её место; высота — по содержимому (со списком языков она выше)."""
+        self.input_frame.update_idletasks()
+        overlay = window_rect(self.root)
+        x, y, w, h = self.input_own or overlay
+        screen = monitor_work_area(x + w // 2, y + h // 2, whole=True)
+        rect = input_row_rect(self.input_own, overlay, self.input_frame.winfo_reqheight(), screen)
+        if self.setup_mode and not self.input_own:
+            # В настройке под ней видны уголки окна переводов, а кнопки настройки она не закрывает.
+            x, y, w, h = rect
+            side = self.grips["sw"].winfo_reqwidth()
+            rect = x + side, max(y, overlay[1] + self.setup_bar.winfo_reqheight()), w - 2 * side, h
+        self.input_win.geometry(rect_to_geometry(rect))
+
+    def _show_input_win(self) -> None:
+        self._place_input()
+        self.input_win.update_idletasks()
+        self.input_win.deiconify()
+        self.input_win.attributes("-topmost", True)
+        self.input_win.lift()
+        if not self.config["show_in_screenshots"]:
+            exclude_from_capture(frame_hwnd(self.input_win))
+
+    def _hide_input_win(self) -> None:
+        if user32.GetForegroundWindow() == frame_hwnd(self.input_win):
+            # Спрятать активное окно — Windows отдаст фокус кому попало, и вернуть его игре будет нельзя.
+            force_foreground(self.hwnd())
+        self.input_win.withdraw()
+
+    def _on_overlay_resized(self) -> None:
+        self._on_overlay_moved()
+        self.redraw()
+
+    def _on_overlay_moved(self, event=None) -> None:
+        """Окно переводов двигают в настройке — неотцепленная строка ответа едет вместе с ним."""
+        if (event is None or event.widget is self.root) and self.setup_mode and not self.input_own:
+            self._place_input()
+
+    def _reply_row_rect(self) -> tuple[int, int, int, int] | None:
+        """Где сейчас открыта утащенная строка ответа. Неутащенная стоит внутри окна переводов — его хватает."""
+        return window_rect(self.input_win) if self.input_open and self.input_own else None
+
+    def own_hwnds(self) -> set[int]:
+        return super().own_hwnds() | {frame_hwnd(self.input_win)}
 
     def toggle_lang_panel(self) -> None:
         """Кнопка языка: раскрыть/свернуть список языков над полем ввода."""
@@ -3897,6 +3997,7 @@ class OverlayUI(BaseUI):
             self.lang_panel.grid_columnconfigure(column, weight=1)
         self.lang_panel.pack(fill="x", pady=(2, 3), before=self.lang_button.master)
         self.lang_panel_open = True
+        self._place_input()
 
     def _toggle_more_langs(self) -> None:
         """«Ещё ▾» — раскрыть редкие языки; «Свернуть ▴» — снова только популярные."""
@@ -3905,9 +4006,12 @@ class OverlayUI(BaseUI):
         self.entry.focus_force()
 
     def _close_lang_panel(self) -> None:
+        was_open = self.lang_panel_open
         self.lang_panel.pack_forget()
         self.lang_panel_open = False
         self.lang_more_open = False
+        if was_open:
+            self._place_input()
 
     def choose_reply_language(self, code: str | None) -> None:
         """Язык ответа выбран вручную (None — авто: язык последнего сообщения)."""
@@ -3947,10 +4051,10 @@ class OverlayUI(BaseUI):
         self.translating = False
         self._update_input_hint()
         self.entry.configure(state="normal")
-        self.input_frame.place(relx=0, rely=1, anchor="sw", relwidth=1)
-        set_click_through(self.hwnd(), False)
         self.root.lift()
-        force_foreground(self.hwnd())
+        self._show_input_win()
+        self.engine.reply_row_rect = self._reply_row_rect()  # сразу: иначе её текст прочитало бы как чат
+        force_foreground(frame_hwnd(self.input_win))
         self.entry.focus_force()
         self.redraw()
 
@@ -3969,8 +4073,7 @@ class OverlayUI(BaseUI):
         self.entry.delete(0, "end")
         self.history_pos = None
         self._close_lang_panel()
-        self.input_frame.place_forget()
-        set_click_through(self.hwnd(), True)
+        self._hide_input_win()
         if return_focus:
             self.return_focus()
         elif forget_prev:
@@ -4051,6 +4154,50 @@ class OverlayUI(BaseUI):
 
         self.grips = DragMover.make_grips(self.root, bar_bg, c["fg"])
         self.mover = DragMover(self.root, [self.setup_bar, row1, grab], self.grips, min_size=(360, 140))
+        self._build_input_setup()
+
+    def _build_input_setup(self) -> None:
+        """Строка ответа в настройке: вместо поля ввода — «тяни отсюда», по бокам стрелки ширины."""
+        c = COLORS
+        bar_bg = "#1e2030"
+        self.input_setup = tk.Frame(self.input_win, bg=bar_bg, highlightthickness=1, highlightbackground=c["accent"])
+        grips = {side: tk.Label(self.input_setup, text=arrow, bg=bar_bg, fg=c["fg"], font=("Segoe UI", 13),
+                                cursor="sb_h_double_arrow", padx=3)
+                 for side, arrow in (("w", "◀"), ("e", "▶"))}
+        grips["w"].pack(side="left", fill="y")
+        grips["e"].pack(side="right", fill="y")
+        self.input_reset = tk.Button(self.input_setup, text="Вернуть на место", command=self._reset_input_place,
+                                     bg="#2a2d3d", fg=c["fg"], relief="flat", font=self.ui_font, padx=6)
+        self.input_grab = tk.Label(self.input_setup, text="✥ Строка ответа — тяни отсюда", bg=bar_bg, fg=c["fg"],
+                                   font=self.ui_font, cursor="fleur")
+        self.input_grab.pack(side="left", fill="both", expand=True)
+        self.input_mover = DragMover(self.input_win, [self.input_setup, self.input_grab], grips, min_size=(360, 30),
+                                     on_moved=self._detach_input, slack=5)
+
+    def _detach_input(self) -> None:
+        """Строку ответа потянули мышью — теперь у неё своё место, за окном переводов она не ездит."""
+        if not self.input_own:
+            self.input_own = window_rect(self.input_win)
+            self._show_input_reset()
+
+    def _reset_input_place(self) -> None:
+        self.input_own = None
+        self._show_input_reset()
+        self._place_input()
+
+    def _show_input_reset(self) -> None:
+        if self.input_own:
+            self.input_reset.pack(side="right", padx=4, before=self.input_grab)
+        else:
+            self.input_reset.pack_forget()
+        self.redraw()  # место под строкой ответа в окне переводов освободилось или снова занято
+
+    def _save_places(self) -> None:
+        """Настройка закончена — запоминаем, где стоят окно переводов и строка ответа."""
+        self.config["overlay_geometry"] = rect_to_geometry(window_rect(self.root))
+        if self.input_own:
+            self.input_own = window_rect(self.input_win)
+        self.config["input_geometry"] = rect_to_geometry(self.input_own) if self.input_own else ""
 
     def _on_icon_toggled(self) -> None:
         self.status_icon.set_enabled(self.icon_var.get())
@@ -4080,12 +4227,19 @@ class OverlayUI(BaseUI):
             self.begin_region_setup()
             self.status_icon.set_setup(True)
             self.root.lift()
+            self._show_input_reset()
+            self.input_setup.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.input_win.attributes("-alpha", 0.88)
+            self._show_input_win()
         else:
             self.setup_bar.place_forget()
             DragMover.hide_grips(self.grips)
             self.canvas.configure(bg=KEY_COLOR)
             self.root.attributes("-alpha", 1.0)
-            self.config["overlay_geometry"] = rect_to_geometry(window_rect(self.root))
+            self._save_places()
+            self._hide_input_win()
+            self.input_setup.place_forget()
+            self.input_win.attributes("-alpha", 1.0)
             set_click_through(self.hwnd(), True)
             self.status_icon.set_setup(False)
             self.end_region_setup()
@@ -4100,7 +4254,7 @@ class OverlayUI(BaseUI):
 
     def close(self) -> None:
         if self.setup_mode:
-            self.config["overlay_geometry"] = rect_to_geometry(window_rect(self.root))
+            self._save_places()
             self.status_icon.set_setup(False)
         super().close()
 
@@ -4252,7 +4406,9 @@ class OverlayUI(BaseUI):
         height = max(canvas.winfo_height(), 50)
         pad = 6
         top = pad + (self.setup_bar.winfo_reqheight() if self.setup_mode else 0)
-        y = height - pad - (self.input_frame.winfo_reqheight() if self.input_open else 0)
+        # строка ответа стоит внизу этого окна (если её не утащили) — поднимаем переводы над ней
+        row_here = (self.input_open or self.setup_mode) and not self.input_own
+        y = height - pad - (self.input_frame.winfo_reqheight() if row_here else 0)
         # Сверху — зеркало чата, под ним — служебные строки (подсказки, твои ответы).
         messages = self.mirror_messages() + self.messages
         if self.setup_mode and not messages:

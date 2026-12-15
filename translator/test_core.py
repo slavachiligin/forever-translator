@@ -367,6 +367,73 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual([m.text for m in ui.mirror_messages()],
                          ["[Mira Holt] (EN): можно баффы?", "[Slava] (ты, перевод с EN): иду к вам"])
 
+    def test_reply_row_place(self):
+        import translator as t
+        screen, overlay = (0, 0, 2560, 1440), (49, 853, 644, 246)
+        self.assertEqual(t.DEFAULT_CONFIG["input_geometry"], "")  # у всех строка ответа остаётся, где была
+        # не трогали: низ окна переводов, во всю его ширину; список языков раскрывается вверх
+        self.assertEqual(t.input_row_rect(None, overlay, 70, screen), (49, 1029, 644, 70))
+        self.assertEqual(t.input_row_rect(None, overlay, 130, screen), (49, 969, 644, 130))
+        # своё место не зависит от окна переводов, низ стоит на месте
+        own = (900, 1300, 500, 70)
+        self.assertEqual(t.input_row_rect(own, overlay, 70, screen), own)
+        self.assertEqual(t.input_row_rect(own, overlay, 130, screen), (900, 1240, 500, 130))
+        # у верхнего края списку языков некуда расти вверх — раскрывается вниз
+        self.assertEqual(t.input_row_rect((900, 10, 500, 70), overlay, 130, screen), (900, 0, 500, 130))
+        # второй монитор отключили — строка возвращается на оставшийся
+        self.assertEqual(t.input_row_rect((4000, 1500, 500, 70), overlay, 70, screen), (2060, 1370, 500, 70))
+        self.assertEqual(t.input_row_rect((-900, -400, 500, 70), overlay, 70, screen), (0, 0, 500, 70))
+
+    def test_reading_waits_while_reply_row_covers_chat(self):
+        import queue, types
+        import ocr
+        import translator as t
+        region, overlay = (0, 500, 600, 300), (0, 200, 600, 250)
+
+        def read_with(row, **config):
+            """Один проход чтения чата: закрашенные места или None, если чтение отложено."""
+            engine = t.Engine(dict(t.DEFAULT_CONFIG, chat_region="600x300+0+500", ocr_interval=0,
+                                   hide_when_not_in_game=False, save_debug_capture=False, **config), queue.Queue())
+            engine.own_window_rect, engine.reply_row_rect = overlay, row
+            painted, seen = [], []
+            frame = types.SimpleNamespace(width=600, height=300, fill_rect=lambda *rect: painted.append(rect))
+
+            class Stop(BaseException):
+                pass
+
+            class Reader:
+                strong_error, engine_name = None, "проверка"
+
+                def __init__(self, _engine): pass
+
+                def read(self, _frame):
+                    seen.append(list(painted))
+                    return []
+
+            grabs = []
+
+            def grab(rect):
+                grabs.append(rect)
+                if len(grabs) > 1:
+                    raise Stop
+                return frame
+
+            saved = ocr.ScreenOCR, ocr.grab, t.log_activity
+            ocr.ScreenOCR, ocr.grab, t.log_activity = Reader, grab, lambda *_: None
+            try:
+                engine._ocr_loop()
+            except Stop:
+                pass
+            finally:
+                ocr.ScreenOCR, ocr.grab, t.log_activity = saved
+            return (seen[0] if seen else None), engine._resume_grace
+
+        self.assertEqual(read_with(None)[0], [])
+        self.assertEqual(read_with((0, 850, 600, 64))[0], [])                    # под чатом — не мешает
+        self.assertEqual(read_with((0, 780, 600, 64))[0], [(0, 280, 600, 20)])   # задевает край — закрашен только он
+        self.assertEqual(read_with((0, 700, 600, 64)), (None, 3))                # закрыла сообщения — чтение ждёт
+        self.assertEqual(read_with((0, 700, 600, 64), show_in_screenshots=False)[0], [])  # на снимках её нет
+
     def test_first_line_split(self):
         import translator as t
 
