@@ -142,6 +142,57 @@ def text_color(frame: Frame, line: core.OcrLine) -> tuple[int, int, int] | None:
             sum(p[3] for p in top) // len(top))
 
 
+# Цвета классов WoW — ими игра красит ники в чате.
+CLASS_COLORS = ("#c69b6d", "#f48cba", "#aad372", "#fff468", "#ffffff", "#0070dd", "#3fc7eb", "#8788ee", "#ff7c0a")
+# Цвета каналов. Если ник такого цвета, значит, цвета классов в этом канале выключены.
+# Рейда нет: он неотличим от друида, да и раскрасится ник тем же цветом.
+PLAIN_NAME_COLORS = ("#aaaaff", "#76c8ff", "#ff80ff", "#40ff40", "#ff4040", "#ff4709")
+NAME_COLOR_TOLERANCE = 40  # насколько точка может отличаться от цвета класса (сглаживание букв)
+NAME_COLOR_MIN_SHARE = 0.02  # меньше такой доли точек — это не буквы, а случайный фон
+NAME_BACKGROUND_SHARE = 0.1  # такая доля точек вне букв — это уже цвет фона
+NAME_EDGE_CONTRAST = 45  # рядом с точкой буквы (до 3 точек вбок) есть обводка — темнее хотя бы на столько
+
+
+def name_color(frame: Frame, line: core.OcrLine) -> str | None:
+    """Цвет ника в строке чата: к какому цвету класса ближе всего точки его букв.
+    «» — ник цвета канала, None — не понять (или нет numpy)."""
+    if line.name_box is None:
+        return None
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    x0, x1 = max(0, int(line.name_box[0])), min(frame.width, int(line.name_box[1]) + 1)
+    y0, y1 = max(0, int(line.top)), min(frame.height, int(line.bottom) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    pixels = np.frombuffer(frame.bgra, dtype=np.uint8).reshape(frame.height, frame.width, 4)[y0:y1, x0:x1, 2::-1]
+    pixels = pixels.astype(np.int32)
+    # Точки букв: у тонкой линии рядом всегда тёмная обводка. Ровный фон её не имеет.
+    light = pixels.sum(axis=2) // 3
+    darkest = light.copy()
+    for shift in (1, 2, 3):
+        darkest[:, shift:] = np.minimum(darkest[:, shift:], light[:, :-shift])
+        darkest[:, :-shift] = np.minimum(darkest[:, :-shift], light[:, shift:])
+    letters = (light - darkest >= NAME_EDGE_CONTRAST).ravel()
+    palette = CLASS_COLORS + PLAIN_NAME_COLORS
+    colors = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in palette], dtype=np.int32)
+    distance = ((pixels.reshape(-1, 1, 3) - colors[None, :, :]) ** 2).sum(axis=2)
+    nearest = distance.argmin(axis=1)
+    close = distance.min(axis=1) <= NAME_COLOR_TOLERANCE ** 2
+    votes = np.bincount(nearest[letters & close], minlength=len(palette))
+    # Песок похож на цвет воина, снег — на жреца, и в просветах между буквами они тоже голосуют.
+    # Цвет, который есть и там, где букв нет, берём, только если другого не нашлось.
+    flat = ~letters
+    around = np.bincount(nearest[flat & close], minlength=len(palette)) / max(1, int(flat.sum()))
+    enough = max(8, NAME_COLOR_MIN_SHARE * light.size)
+    clean = np.where(around < NAME_BACKGROUND_SHARE, votes, 0)
+    best = int((clean if clean.max() >= enough else votes).argmax())
+    if votes[best] < enough:
+        return None
+    return palette[best] if best < len(CLASS_COLORS) else ""
+
+
 # ---------------------------------------------------------------------------
 # Распознавание
 # ---------------------------------------------------------------------------
@@ -233,4 +284,5 @@ class ScreenOCR:
             lines = core.merge_ocr(self._recognize(self.cyrillic, bitmap), self._recognize(self.latin, bitmap))
         for line in lines:
             line.color = text_color(frame, line)
+            line.name_color = name_color(frame, line)
         return lines

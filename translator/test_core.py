@@ -254,6 +254,145 @@ class AssembleTest(unittest.TestCase):
         self.assertEqual(core.parse_line(messages[1]).text, "Guys, I need to drink mana")
 
 
+class SpeakerTest(unittest.TestCase):
+    """Подпись перевода: имя цветом класса, без канала, «говорит» и языка (как просили в отчёте)."""
+
+    CLASS_BLUE = "#3fc7eb"  # маг
+
+    def test_player_name(self):
+        for header, name in (("[Pablo] говорит", "Pablo"), ("[Mira Holt] roopt", "Mira Holt"), ("[Mira Holt] rоBорuT", "Mira Holt"),
+                             ("[Hans] шепчет вам", "Hans"), ("[Группа] [Pablo-Sanguino]", "Pablo-Sanguino"),
+                             ("[Лидер группы] Brann Oakley", "Brann Oakley"), ("17:18:44 [Рейд] [Kessa]", "Kessa"),
+                             ("[2. Торговля] [Seller]", "Seller"), ("Вы шепчете [Marie]", "Marie"),
+                             ("[Группа] [Mira Holt", "Mira Holt"), ("LFG Forever", "LFG Forever")):
+            self.assertEqual(core.player_name(header), name, header)
+
+    def test_speaker_parts(self):
+        import translator as t
+        self.assertEqual("".join(t.speaker_parts("[Группа] [Pablo-Sanguino]")), "[Pablo]")
+        self.assertEqual("".join(t.speaker_parts("[Mira Holt] roopt")), "[Mira Holt]")
+        self.assertEqual("".join(t.speaker_parts("Вы шепчете [Marie]")), "→ [Marie]")
+        self.assertEqual("".join(t.speaker_parts("LFG Forever")), "LFG Forever")
+
+    def test_name_colors_vote(self):
+        colors = core.NameColors(limit=2)
+        self.assertIsNone(colors.get("pablo"))
+        colors.add("pablo", "#c69b6d")  # один снимок ошибся
+        for _ in range(3):
+            colors.add("pablo", self.CLASS_BLUE)
+        self.assertEqual(colors.get("pablo"), self.CLASS_BLUE)
+        colors.add("hans", "")  # цвета классов в этом канале выключены
+        self.assertIsNone(colors.get("hans"))
+        colors.add("marie", "#ffffff")
+        self.assertIsNone(colors.get("pablo"))  # старые забываются
+
+    def test_colors_from_lines(self):
+        colors = core.NameColors()
+        line = L("[Mira Holt] roopt: can i get buffs", 300)
+        line.name_color = self.CLASS_BLUE
+        messages = core.assemble_messages([line], 500, colors)
+        entry_key = core.MessageBook.keys_for(core.parse_line(messages[0]))[0]
+        self.assertEqual(colors.get(entry_key), self.CLASS_BLUE)
+
+    def test_name_box(self):
+        words = [core.OcrWord("[Группа]", 0, 0, 80, 14), core.OcrWord("[Mira", 85, 0, 50, 14),
+                 core.OcrWord("Holt]:", 140, 0, 60, 14), core.OcrWord("[Меч]", 205, 0, 50, 14)]
+        self.assertEqual(core.name_box(words), (95, 180))
+        self.assertIsNone(core.name_box(words[:1]))
+        self.assertIsNone(core.name_box([core.OcrWord("получает", 0, 0, 80, 14), core.OcrWord("[Меч]", 85, 0, 50, 14)]))
+
+    @staticmethod
+    def _frame(ocr, background, stripes):
+        """Строка из вертикальных «букв» шириной 2 точки с чёрной обводкой; stripes: [(x0, x1, цвет)]."""
+        width, height = 200, 16
+        rows = bytearray()
+        for y in range(height):
+            row = [background] * width
+            for x0, x1, color in stripes if 3 <= y < 13 else ():
+                for x in range(x0, x1 - 3, 6):
+                    row[x:x + 4] = [(0, 0, 0), color, color, (0, 0, 0)]
+            for r, g, b in row:
+                rows += bytes((b, g, r, 255))
+        return ocr.Frame(width, height, rows)
+
+    def test_name_color_from_pixels(self):
+        import ocr
+        white, mage, sand = (255, 255, 255), (63, 199, 235), (198, 155, 109)
+        line = core.OcrLine("[Mira Holt] говорит: hi", 0, 200, 0, 15, name_box=(10, 90))
+        stripes = [(0, 10, white), (10, 90, mage), (90, 200, white)]
+        self.assertEqual(ocr.name_color(self._frame(ocr, (20, 20, 20), stripes), line), "#3fc7eb")
+        # песочный фон цвета воина и белый цвета жреца — не ник: такой цвет есть и там, где букв нет
+        self.assertEqual(ocr.name_color(self._frame(ocr, white, stripes), line), "#3fc7eb")
+        self.assertEqual(ocr.name_color(self._frame(ocr, sand, stripes), line), "#3fc7eb")
+        self.assertIsNone(ocr.name_color(self._frame(ocr, sand, []), line))
+        # ник цвета канала (группа) — цвета классов выключены
+        party = (170, 170, 255)
+        self.assertEqual(ocr.name_color(self._frame(ocr, (20, 20, 20), [(0, 200, party)]), line), "")
+        self.assertIsNone(ocr.name_color(self._frame(ocr, (20, 20, 20), stripes), L("без имени", 200)))
+
+    def _overlay(self, **config):
+        import queue
+        import translator as t
+        ui = t.OverlayUI.__new__(t.OverlayUI)  # без окна: проверяем только текст и цвета
+        ui.config = dict(t.DEFAULT_CONFIG, **config)
+        ui.engine = t.Engine(ui.config, queue.Queue())
+        ui.translation_on = True
+        ui._reveal_until = ui._hover_until = 0.0
+        ui._view_since = {}
+        return ui
+
+    def _say(self, ui, header, translated, own=False):
+        entry, _ = ui.engine.book.lookup(core.ChatLine(header, f"original {translated}", False))
+        entry.state, entry.fresh, entry.own = "done", True, own
+        entry.result = core.Translation(f"original {translated}", translated, "en", provider="yandex")
+        ui._mirror_ids = [e.id for e in ui.engine.book.recent(50)]
+
+    def test_overlay_shows_only_name(self):
+        ui = self._overlay()
+        self.assertFalse(ui.config["show_language"])
+        ui.engine.name_colors.add("miraholt", self.CLASS_BLUE)
+        self._say(ui, "[Mira Holt] roopt", "можно баффы?")
+        self._say(ui, "[Группа] [Pablo]", "погнали на босса")
+        self._say(ui, "[Группа] [Slava]", "иду к вам", own=True)
+        first, second, own = ui.mirror_messages()
+        self.assertEqual(first.text, "[Mira Holt]: можно баффы?")
+        self.assertEqual((first.text[slice(*first.name_at)], first.name_color), ("Mira Holt", self.CLASS_BLUE))
+        self.assertEqual((second.text, second.color, second.name_color), ("[Pablo]: погнали на босса", "#aaaaff", None))
+        self.assertEqual(own.text, "[Slava] (ты): иду к вам")
+
+    def test_overlay_with_language(self):
+        ui = self._overlay(show_language=True)
+        self._say(ui, "[Mira Holt] roopt", "можно баффы?")
+        self._say(ui, "[Группа] [Slava]", "иду к вам", own=True)
+        self.assertEqual([m.text for m in ui.mirror_messages()],
+                         ["[Mira Holt] (EN): можно баффы?", "[Slava] (ты, перевод с EN): иду к вам"])
+
+    def test_first_line_split(self):
+        import translator as t
+
+        class Mono:  # каждая буква — 10 точек
+            @staticmethod
+            def measure(text):
+                return 10 * len(text)
+
+        def split(text, wrap):
+            return t.OverlayUI._split_first_line(
+                t.OverlayMessage(text, "#ffffff", 0, 0, name_at=(1, 6), name_color="#3fc7eb"), Mono, wrap)
+
+        pieces, rest = split("[Pablo]: раз два три", 150)
+        self.assertEqual([p[0] for p in pieces], ["[", "Pablo", "]: раз"])
+        self.assertEqual((pieces[1][1], rest), ("#3fc7eb", "два три"))
+        self.assertEqual(split("[Pablo]: раз", 500)[1], "")
+        self.assertEqual("".join(p[0] for p in split("[Pablo]: " + "я" * 40, 160)[0]), "[Pablo]:")
+        self.assertEqual(split("[Pablo]: раз", 60), ([], "[Pablo]: раз"))  # имя не влезает — обычный перенос
+
+    def test_channel_colors_without_label(self):
+        import translator as t
+        self.assertEqual(t.channel_color("[2. Торговля] [Seller]"), "#ffc0c0")
+        self.assertEqual(t.channel_color("[Mira Holt] крт"), "#ff4040")
+        self.assertEqual(t.channel_color("[Mira Holt] говорит"), "#ffffff")
+
+
 class MessageBookTest(unittest.TestCase):
     def test_split_timestamp(self):
         self.assertEqual(core.split_timestamp("17:18:44 [Группа] [Pablo]"), ("17:18:44", "[Группа] [Pablo]"))

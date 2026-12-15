@@ -315,7 +315,8 @@ class StrongOCR:
                 continue
             text = core.fix_mixed_scripts(core.merge_line(cyr_words, lat_words))
             if text:
-                result.append(core.OcrLine(text, x0, x1, y0, y1))
+                result.append(core.OcrLine(text, x0, x1, y0, y1,
+                                           name_box=core.name_box(cyr_words) or core.name_box(lat_words)))
         return result
 
     def read_words(self, bgr: np.ndarray) -> tuple[list[list[core.OcrWord]], list[list[core.OcrWord]]]:

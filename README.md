@@ -38,7 +38,8 @@ command (`/p`, `/ra`, `/w Name`) — you paste it and press Enter yourself.
 ## Features
 
 - **Live chat mirror.** Translations appear above the chat in the same order and colors as the game chat;
-  hover the chat to see translations of older lines. Messages already in your language are skipped.
+  hover the chat to see translations of older lines. Messages already in your language are skipped. Names keep
+  their in-game class color; the original language tag is optional.
 - **Game-aware translation.** A built-in dictionary of 200+ WoW terms (raids, dungeons, roles, class
   abilities, loot rules, raid marks) keeps translators from turning *pull* into "drag" or *taunt* into
   "mockery". Explanations in brackets are optional — or keep abbreviations exactly as written.

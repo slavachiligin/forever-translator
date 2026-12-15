@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.57"
+APP_VERSION = "1.5.58"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -119,6 +119,7 @@ DEFAULT_CONFIG = {
     "show_original": False,
     "mirror_chat": True,  # окно переводов повторяет то, что сейчас видно в чате (с переключением вкладок)
     "show_time": False,   # время у переводов (из чата или «~ЧЧ:ММ»)
+    "show_language": False,  # язык оригинала у переводов: «[Pablo] (ES): …»
     "font_family": "Segoe UI Semibold",
     "opacity": 0.92,
     "font_size": 11,
@@ -174,7 +175,9 @@ def channel_color(header: str) -> str:
     for keys, color in CHANNEL_COLORS:
         if any(key in low for key in keys):
             return color
-    return "#ffffff"
+    if core.is_yell_header(header):
+        return "#ff4040"  # «кричит» с ошибками распознавания
+    return "#ffc0c0" if _NUMBERED_CHANNEL_RE.match(header) else "#ffffff"
 
 
 def own_message_color(header: str) -> str:
@@ -223,6 +226,15 @@ def short_header(header: str) -> str:
     if match:
         header = f"{match.group(1)} {match.group(2)}"
     return header
+
+
+def speaker_parts(header: str) -> tuple[str, str, str]:
+    """Как подписать перевод: (до имени, имя, после имени) — «[», «Pablo», «]». Канала и «говорит» нет:
+    канал виден по цвету, как в игре. Твой исходящий шёпот — «→ [Marie]». Аддон — просто название."""
+    name = _REALM_RE.sub(r"\1", core.player_name(header))
+    if core.is_addon_header(header):
+        return "", name, ""
+    return ("→ [" if core.is_own_whisper(header) else "["), name, "]"
 
 
 _BRACKETS_RE = re.compile(r"\[([^\]]+)\]")
@@ -1121,6 +1133,7 @@ class Engine:
         self.tracker = core.LanguageTracker(my_language=self.my_lang)
         self.diff = core.ChatDiff()
         self.book = core.MessageBook()  # все виденные сообщения и их переводы
+        self.name_colors = core.NameColors()  # цвета ников (классов), снятые с чата
         self._recent_readings: deque = deque(maxlen=3)  # прочтения последних снимков (для подтверждения)
         self._last_visible: list[int] = []
         # сколько ближайших снимков считать «возвращением»: после запуска программы и после паузы
@@ -1518,7 +1531,7 @@ class Engine:
                 finally:
                     if reader.engine_name != engine_before:
                         log_activity(f"распознавание текста: {reader.engine_name} ({reader.strong_error})")
-                messages = core.assemble_messages(lines, frame.width)
+                messages = core.assemble_messages(lines, frame.width, self.name_colors)
                 if not reported_ok:
                     reported_ok = True
                     self.events.put(("reader_status", True, None))
@@ -3505,6 +3518,11 @@ class BaseUI:
                 save_config(self.config)
                 self.show_notice("Сокращения поясняются в скобках" if self.config["explain_slang"]
                                  else "Сокращения остаются как написаны, без пояснений")
+            elif event[1] == "toggle_language":
+                self.config["show_language"] = not self.config.get("show_language", False)
+                save_config(self.config)
+                self.show_notice("У переводов виден язык: (EN), (ES)…" if self.config["show_language"]
+                                 else "Язык у переводов не показывается")
             elif event[1] == "toggle_stats":
                 self.config["anonymous_stats"] = not self.config.get("anonymous_stats", True)
                 save_config(self.config)
@@ -3625,6 +3643,8 @@ class OverlayMessage:
     ttl: float
     small: bool = False
     fade: float = 1.0  # 1 — видно полностью, 0 — погасло
+    name_at: tuple[int, int] | None = None  # где в text имя автора — оно своего цвета
+    name_color: str | None = None
 
 
 FADE_DURATION = 2.0  # сек: за сколько перевод плавно гаснет в конце
@@ -4180,33 +4200,44 @@ class OverlayUI(BaseUI):
                 continue  # погасло
             prefix = f"{entry.time_label()} " if self.config.get("show_time") else ""
             if entry.result is not None and entry.result.error:
-                text = f"{prefix}{short_header(entry.header)}: не удалось перевести — {entry.result.error}"
+                body, mark = f"не удалось перевести — {entry.result.error}", ""
                 color, small = COLORS["error"], True
-            elif entry.shown and entry.own:
-                lang = (entry.result.source_lang or "?").upper()
-                mark = "ты" if entry.result.provider == "sent" else f"ты, перевод с {lang}"
-                text = f"{prefix}{short_header(entry.header)} ({mark}): {entry.result.translated}"
-                color, small = own_message_color(entry.header), False
             elif entry.shown:
-                lang = (entry.result.source_lang or "?").upper()
-                text = f"{prefix}{short_header(entry.header)} ({lang}): {entry.result.translated}"
-                color, small = channel_color(entry.header), False
+                body, mark = entry.result.translated, self._language_mark(entry.result, entry.own)
+                color, small = (own_message_color if entry.own else channel_color)(entry.header), False
             else:
                 continue
-            signature = (short_header(entry.header), text.split(": ", 1)[-1])
+            signature = (core.header_key(entry.header), color, body)
             if signature in shown:
                 continue  # такой же перевод от того же человека уже на экране
             shown.add(signature)
-            items.append(OverlayMessage(text, color, 0, 0, small=small, fade=fade))
+            items.append(self._signed_message(prefix, entry.header, mark, body, color, small, fade))
             if self.config["show_original"] and not small:
                 items.append(OverlayMessage(f"    {entry.line.text}", COLORS["muted"], 0, 0, small=True, fade=fade))
         return items
+
+    def _language_mark(self, result: core.Translation, own: bool = False) -> str:
+        """Пометка после имени: « (EN)» — если включено «Показывать язык», « (ты)» — у своих сообщений."""
+        lang = (result.source_lang or "?").upper() if self.config.get("show_language", False) else ""
+        if own:
+            return f" (ты, перевод с {lang})" if lang and result.provider != "sent" else " (ты)"
+        return f" ({lang})" if lang else ""
+
+    def _signed_message(self, prefix: str, header: str, mark: str, body: str, color: str, small: bool = False,
+                        fade: float = 1.0, ttl: float = 0) -> OverlayMessage:
+        """«[Pablo]: …» — скобки и текст цветом канала, имя цветом класса, как в самой игре."""
+        before, name, after = speaker_parts(header)
+        start = len(prefix) + len(before)
+        text = f"{prefix}{before}{name}{after}{mark}: {body}"
+        name_color = None if small else self.engine.name_colors.get(core.header_key(header))
+        return OverlayMessage(text, color, time.time() if ttl else 0, ttl, small=small, fade=fade,
+                              name_at=(start, start + len(name)) if name_color else None, name_color=name_color)
 
     def _animate(self) -> None:
         """Плавное угасание: перерисовываем, только если что-то на экране изменилось."""
         try:
             self._check_hover(time.time())
-            signature = tuple((m.text, round(m.fade, 2)) for m in self.mirror_messages())
+            signature = tuple((m.text, m.name_color, round(m.fade, 2)) for m in self.mirror_messages())
             if signature != self._mirror_signature:
                 self._mirror_signature = signature
                 self.redraw()
@@ -4225,22 +4256,74 @@ class OverlayUI(BaseUI):
         # Сверху — зеркало чата, под ним — служебные строки (подсказки, твои ответы).
         messages = self.mirror_messages() + self.messages
         if self.setup_mode and not messages:
-            messages = [OverlayMessage("17:20 [Группа] Pablo (ES): здесь будут переводы чата", "#aaaaff", 0, 0)]
+            messages = [OverlayMessage("[Pablo]: здесь будут переводы чата", "#aaaaff", 0, 0,
+                                       name_at=(1, 6), name_color="#3fc7eb")]
         wrap = width - 2 * pad - 4
         for msg in reversed(messages):
-            font = self.small_font if msg.small else self.font
-            # Угасание: цвет темнеет, а под конец пропадает и обводка.
-            color = msg.color if msg.fade >= 1 else blend_color(msg.color, "#1a1a1a", 1 - msg.fade)
-            if msg.fade > 0.4:
-                for dx, dy in OUTLINE_OFFSETS:
-                    canvas.create_text(pad + dx, y + dy, text=msg.text, fill="#000000", font=font,
-                                       anchor="sw", width=wrap, tags=("msg", "outline"))
-            item = canvas.create_text(pad, y, text=msg.text, fill=color, font=font,
-                                      anchor="sw", width=wrap, tags=("msg",))
-            x1, y1, x2, y2 = canvas.bbox(item)
-            y -= (y2 - y1) + 3
+            y -= self._draw_message(msg, pad, y, wrap) + 3
             if y < top:
                 break
+
+    def _draw_message(self, msg: OverlayMessage, x: int, y: int, wrap: int) -> int:
+        """Рисует сообщение снизу вверх от y и возвращает его высоту."""
+        font = self.small_font if msg.small else self.font
+
+        def faded(color: str) -> str:
+            # Угасание: цвет темнеет, а под конец пропадает и обводка.
+            return color if msg.fade >= 1 else blend_color(color, "#1a1a1a", 1 - msg.fade)
+
+        first, rest = self._split_first_line(msg, font, wrap)
+        height = 0
+        if rest:
+            _x1, y1, _x2, y2 = self._draw_text(x, y, rest, faded(msg.color), font, wrap, msg.fade)
+            height = y2 - y1
+        # Обводка всех кусков строки — раньше букв: иначе чёрный край имени ложился бы на скобки.
+        pieces, left = [], x
+        for text, color in first:
+            pieces.append((left, text, color))
+            left += font.measure(text)
+        if msg.fade > 0.4:
+            for piece_x, text, _color in pieces:
+                self._draw_outline(piece_x, y - height, text, font, 0)
+        for piece_x, text, color in pieces:
+            self.canvas.create_text(piece_x, y - height, text=text, fill=faded(color), font=font, anchor="sw",
+                                    tags=("msg",))
+        return height + (font.metrics("linespace") if first else 0)
+
+    @staticmethod
+    def _split_first_line(msg: OverlayMessage, font: tkfont.Font, wrap: int) -> tuple[list[tuple[str, str]], str]:
+        """(куски первой строки со своими цветами, остальной текст). Холст рисует текст одним цветом, поэтому
+        строку с цветным именем делим сами; остальное переносит сам холст. Без цветного имени первой строки нет."""
+        if not msg.name_at or not msg.name_color:
+            return [], msg.text
+        start, end = msg.name_at
+        text = msg.text.replace("\n", " ")
+        before, name, after = text[:start], text[start:end], text[end:]
+        room = wrap - font.measure(before) - font.measure(name)
+        if room < font.measure(after[:2]):
+            return [], msg.text  # имя шире окна — пусть переносится как обычный текст
+        cut = len(after)
+        while font.measure(after[:cut]) > room:
+            space = after.rfind(" ", 0, cut)
+            if space <= 0:  # первое же слово длиннее строки — режем по буквам
+                while cut > 1 and font.measure(after[:cut]) > room:
+                    cut -= 1
+                break
+            cut = space
+        pieces = [(before, msg.color), (name, msg.name_color), (after[:cut], msg.color)]
+        return [piece for piece in pieces if piece[0]], after[cut:].lstrip()
+
+    def _draw_outline(self, x: int, y: int, text: str, font: tkfont.Font, wrap: int) -> None:
+        for dx, dy in OUTLINE_OFFSETS:
+            self.canvas.create_text(x + dx, y + dy, text=text, fill="#000000", font=font, anchor="sw",
+                                    width=wrap, tags=("msg", "outline"))
+
+    def _draw_text(self, x: int, y: int, text: str, color: str, font: tkfont.Font, wrap: int,
+                   fade: float) -> tuple[int, int, int, int]:
+        if fade > 0.4:
+            self._draw_outline(x, y, text, font, wrap)
+        return self.canvas.bbox(self.canvas.create_text(x, y, text=text, fill=color, font=font, anchor="sw",
+                                                        width=wrap, tags=("msg",)))
 
     # --- реакции на события ------------------------------------------------
 
@@ -4249,8 +4332,11 @@ class OverlayUI(BaseUI):
             return  # перевод уже показан в зеркале чата
         timestamp, header = core.split_timestamp(line.header)
         prefix = f"{timestamp[:5]} " if timestamp else time.strftime("~%H:%M ")
-        lang = (result.source_lang or "?").upper()
-        self.add_message(f"{prefix}{short_header(header)} ({lang}): {result.translated}", channel_color(header))
+        ttl = float(self.config["fade_seconds"]) or 30.0
+        self.messages.append(self._signed_message(prefix, header, self._language_mark(result), result.translated,
+                                                  channel_color(header), ttl=ttl))
+        del self.messages[:-60]
+        self.redraw()
         if self.config["show_original"]:
             self.add_message(f"    {line.text}", COLORS["muted"], small=True)
 
@@ -4450,8 +4536,17 @@ class WindowUI(BaseUI):
     def show_incoming(self, line, result) -> None:
         timestamp, header = core.split_timestamp(line.header)
         prefix = f"{timestamp[:5]} " if timestamp else time.strftime("~%H:%M ")
-        self._write([(f"{prefix}{header}  ", "header"), (f"{(result.source_lang or '?').upper()}\n", "lang"),
+        before, name, after = speaker_parts(header)
+        color = channel_color(header)
+        lang = f"  {(result.source_lang or '?').upper()}" if self.config.get("show_language", False) else ""
+        self._write([(prefix, "muted"), (before, self._color_tag(color)),
+                     (name, self._color_tag(self.engine.name_colors.get(core.header_key(header)) or color)),
+                     (after, self._color_tag(color)), (f"{lang}\n", "lang"),
                      (f"{result.translated}\n", "text"), (f"{line.text}\n", "orig")])
+
+    def _color_tag(self, color: str) -> str:
+        self.log.tag_configure(color, foreground=color, font=("Segoe UI", max(int(self.config["font_size"]) - 2, 8)))
+        return color
 
     def show_incoming_error(self, line, result) -> None:
         self._write([(f"{line.header}: {line.text}\n", "header"),
