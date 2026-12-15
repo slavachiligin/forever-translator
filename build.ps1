@@ -36,7 +36,7 @@ $selftest | ForEach-Object { "   $_" }
 Remove-Item -Force $report
 if ($CI) {
     # на сервере сборки нет русского OCR Windows и бывают сбои сети — проверяем то, что зависит от сборки
-    $bad = $selftest | Where-Object { $_ -match "^(разбор чата|сильное распознавание).*ОШИБКА" }
+    $bad = $selftest | Where-Object { $_ -match "^(разбор чата|цвет ника|сильное распознавание).*ОШИБКА" }
 } else {
     $bad = $selftest | Where-Object { $_ -cmatch "ОШИБКА|: НЕТ|НЕ НАЙДЕН" }
 }

@@ -4608,6 +4608,21 @@ def strong_ocr_selftest() -> str:
         return f"сильное распознавание (PP-OCR): ОШИБКА {exc!r}"
 
 
+def name_color_selftest() -> str:
+    """Цвет ника на нарисованной строке: ошибка здесь остановила бы чтение чата целиком."""
+    try:
+        import ocr
+        width, height, mage = 120, 16, (235, 199, 63, 255)  # BGRA: цвет мага
+        dark, edge = (20, 20, 20, 255), (0, 0, 0, 255)
+        letters = [edge, mage, mage, edge, dark, dark] * (width // 6)
+        rows = [letters if 3 <= y < 13 else [dark] * width for y in range(height)]
+        frame = ocr.Frame(width, height, bytearray(value for row in rows for pixel in row for value in pixel))
+        color = ocr.name_color(frame, core.OcrLine("[Pablo]: hi", 0, width, 0, height, name_box=(0, width)))
+        return "цвет ника: ок" if color == "#3fc7eb" else f"цвет ника: ОШИБКА ({color})"
+    except Exception as exc:
+        return f"цвет ника: ОШИБКА {exc!r}"
+
+
 def chat_pipeline_selftest() -> str:
     """Разбор строк чата без сети: ловит модули, которых нет в сборке (как unicodedata в 1.5.41)."""
     try:
@@ -4647,6 +4662,7 @@ def run_selftest() -> None:
         report.append(f"OCR Windows: ОШИБКА {exc!r}")
     report.append(strong_ocr_selftest())
     report.append(chat_pipeline_selftest())
+    report.append(name_color_selftest())
     config = load_config()
     chain = core.ProviderChain(deepl_key_fn=lambda: str(config.get("deepl_key", "")).strip())
     working = 0

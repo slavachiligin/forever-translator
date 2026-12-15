@@ -284,5 +284,8 @@ class ScreenOCR:
             lines = core.merge_ocr(self._recognize(self.cyrillic, bitmap), self._recognize(self.latin, bitmap))
         for line in lines:
             line.color = text_color(frame, line)
-            line.name_color = name_color(frame, line)
+            try:
+                line.name_color = name_color(frame, line)
+            except Exception:
+                line.name_color = None  # ник будет цвета канала — это не повод не прочитать чат
         return lines
