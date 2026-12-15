@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://translator.chilldevs.com/"><b>Website &amp; download</b></a> ·
   <a href="docs/PRIVACY.md">Privacy policy</a> ·
-  <a href="#code-signing-policy">Code signing policy</a> ·
+  <a href="#code-signing">Code signing</a> ·
   <a href="LICENSE">MIT license</a>
 </p>
 
@@ -135,16 +135,17 @@ The manifest is signed with Ed25519 and verified against the public key built in
 files are downloaded, checked and swapped in, and the update is applied when WoW is not in the foreground.
 Publishing releases requires the private signing key, which is not part of this repository.
 
-## Code signing policy
+## Code signing
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/).
+The Windows binaries are currently **not code-signed**, so SmartScreen may show "Windows protected your PC" when
+you run the installer for the first time. To check that a download is genuine, compare its SHA-256 with the one
+listed on the [release page](https://github.com/slavachiligin/forever-translator/releases):
 
-- Committers and reviewers: [repository owner](https://github.com/slavachiligin)
-- Approvers: [repository owner](https://github.com/slavachiligin)
+```powershell
+Get-FileHash .\ForeverTranslatorSetup.exe -Algorithm SHA256
+```
 
-Only binaries built by this repository's [GitHub Actions workflow](.github/workflows/build.yml) from its source
-code are signed, and every release is approved manually.
+Automatic updates are protected separately: see [Updates](#updates).
 
 ## Privacy
 

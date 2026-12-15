@@ -16,6 +16,7 @@ translator/selftest.txt
 
 # публикация на сервер обновлений и стенды на настоящих снимках чата — только у автора
 publish.ps1
+github_release.py
 feedback.ps1
 server/
 tools/publish_modules.py
