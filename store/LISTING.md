@@ -67,7 +67,6 @@ The user interface is in Russian. No account is needed. An internet connection i
 Generative AI (Google Gemini) is optional, off by default and works only with the user's own API key. Updates are
 delivered only by the Store; the app's own updater is disabled in this package.
 
-## После регистрации названия
-Partner Center → Product management → Product identity: три значения (`Package/Identity/Name`,
-`Package/Identity/Publisher`, `Package/Properties/PublisherDisplayName`) переносятся в `store/identity.json`.
-Это открытые данные, они видны в любом установленном пакете.
+## Продукт в магазине
+Store ID `9PKJPM5PBDXX`, страница: https://apps.microsoft.com/detail/9PKJPM5PBDXX
+Издатель Chilldevs; данные пакета — в `store/identity.json`.

@@ -1,7 +1,7 @@
 {
-  "_": "Временные значения для проверочной сборки. Настоящие — из Partner Center → Product identity, после регистрации названия.",
-  "Name": "ForeverTranslator.Test",
-  "Publisher": "CN=ForeverTranslatorTest",
-  "PublisherDisplayName": "Forever Translator",
+  "_": "Из Partner Center → Product identity. Это открытые данные: они видны в любом установленном пакете.",
+  "Name": "Chilldevs.ForeverTranslator",
+  "Publisher": "CN=9F2ACE5A-5B5B-4706-B186-96815AEC6C84",
+  "PublisherDisplayName": "Chilldevs",
   "DisplayName": "Forever Translator"
 }
