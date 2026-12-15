@@ -1988,7 +1988,7 @@ class Updater:
         """Лёгкая проверка: version.json (~60 байт). Полный список файлов — только если вышла
         новая версия. 1000 программ раз в 10 минут — это ~2 запроса в секунду крошечного файла,
         серверу незаметно; а обновление приходит не позже чем через ~10 минут после выпуска."""
-        if self.busy or self.downloaded_version:
+        if STORE or self.busy or self.downloaded_version:
             return
 
         def work() -> None:
@@ -2032,6 +2032,8 @@ class Updater:
         return manifest
 
     def check_async(self, manual: bool) -> None:
+        if STORE:  # версию из магазина обновляет только магазин
+            return
         self.last_full_check = time.time()
 
         def work() -> None:
@@ -2071,7 +2073,7 @@ class Updater:
         threading.Thread(target=work, daemon=True).start()
 
     def install_async(self, data: dict, auto: bool = False) -> None:
-        if self.busy:
+        if STORE or self.busy:
             return
         self.busy = True
 

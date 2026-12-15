@@ -1164,6 +1164,18 @@ class StorePackageTest(unittest.TestCase):
                 self.assertEqual(t.load_config()["hotkey"], "f10")  # второй раз не перетираем
             self.assertEqual(json.load(open(source, encoding="utf-8"))["hotkey"], "f9")
 
+    def test_own_updater_never_runs(self):
+        import queue
+        import translator as t
+        from unittest import mock
+        updater = t.Updater(dict(t.DEFAULT_CONFIG), queue.Queue())
+        with mock.patch.object(t, "STORE", True), mock.patch.object(t.threading, "Thread") as thread:
+            updater.check_async(manual=True)
+            updater.poll_async()
+            updater.install_async({"version": "99.0.0", "files": []}, auto=True)
+        thread.assert_not_called()
+        self.assertFalse(updater.busy)
+
     def test_manifest_matches_program(self):
         import storepkg
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

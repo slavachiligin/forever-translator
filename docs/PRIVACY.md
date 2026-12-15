@@ -26,6 +26,11 @@ It does not sell or share data, show ads, read game memory or press keys for you
 - Auto-update: tray menu → “Ещё настройки” → “Обновлять автоматически”.
 - Gemini and DeepL are used only after you add your own key.
 
+### Microsoft Store version
+- Nothing is sent until you agree in the first-run window. You can withdraw consent at any time: tray menu → “Ещё настройки” → “Отозвать согласие на отправку текста…”.
+- Anonymous statistics are off until you turn them on.
+- Settings and logs are stored in the app's own data folder and are deleted by Windows when you uninstall the app. Updates are delivered by the Microsoft Store, not by translator.chilldevs.com.
+
 ### Contact
 Questions and report deletion requests: “Report a problem” in the program or [GitHub issues](https://github.com/slavachiligin/forever-translator/issues).
 
@@ -57,6 +62,11 @@ Questions and report deletion requests: “Report a problem” in the program or
 - Автообновление — меню у часов → «Ещё настройки» → «Обновлять автоматически».
 - Gemini и DeepL работают, только если ты сам добавишь свой ключ.
 
-### 5. Связь
+### 5. Версия из Microsoft Store
+- Пока ты не согласишься в окне первого запуска, программа ничего не отправляет. Согласие можно отозвать в любой момент: меню у часов → «Ещё настройки» → «Отозвать согласие на отправку текста…».
+- Анонимная статистика выключена, пока ты сам её не включишь.
+- Настройки и журналы лежат в собственной папке данных программы, Windows удаляет их вместе с ней. Обновления приходят из Microsoft Store, а не с translator.chilldevs.com.
+
+### 6. Связь
 Вопросы и просьбы удалить отчёт — через «Сообщить о проблеме» в программе или на GitHub:
 https://github.com/slavachiligin/forever-translator/issues

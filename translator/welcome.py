@@ -26,6 +26,7 @@ class Welcome:
     def __init__(self, root: tk.Tk, helpers: dict):
         self.root, self.h, self.c = root, helpers, helpers["colors"]
         self.accepted = False
+        self.scale = root.winfo_fpixels("1i") / 96  # масштаб экрана Windows: 125 %, 150 %…
         self.stats = tk.BooleanVar(root, value=False)  # статистика — только если человек сам включил
         root.title("Forever Translator")
         root.configure(bg=self.c["bg"])
@@ -48,7 +49,7 @@ class Welcome:
     def _label(self, text: str, color: str = "fg", font=("Segoe UI", 10), pady=0, parent=None) -> tk.Label:
         parent = parent or self.page
         label = tk.Label(parent, text=text, bg=parent.cget("bg"), fg=self.c[color], font=font, anchor="w",
-                         justify="left", wraplength=500)
+                         justify="left", wraplength=round(500 * self.scale))
         label.pack(fill="x", pady=pady)
         return label
 
