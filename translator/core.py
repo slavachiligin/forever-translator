@@ -1157,6 +1157,9 @@ class OcrLine:
     top: float
     bottom: float
     color: tuple[int, int, int] | None = None  # цвет букв: у перенесённой строки он тот же
+    # цвет ника (в WoW — цвет класса), «» — ник того же цвета, что и канал, None — не понять
+    name_color: str | None = None
+    name_box: tuple[float, float] | None = None  # где на снимке имя автора: (слева, справа)
 
 
 # Буквы, которые латинское распознавание не может принять за похожую латинскую.
@@ -1280,7 +1283,8 @@ def merge_ocr(cyr_lines: list[list[OcrWord]], lat_lines: list[list[OcrWord]]) ->
         text = merge_line(cyr, lat)
         if text:
             result.append(OcrLine(text, min(w.x for w in words), max(w.x + w.w for w in words),
-                                  min(w.y for w in words), max(w.y + w.h for w in words)))
+                                  min(w.y for w in words), max(w.y + w.h for w in words),
+                                  name_box=name_box(lat) or name_box(cyr)))
     return result
 
 
@@ -1562,10 +1566,65 @@ def _same_color(a: OcrLine | None, b: OcrLine) -> bool:
     return sum((x - y) ** 2 for x, y in zip(a.color, b.color)) ** 0.5 < 70
 
 
-def assemble_messages(lines: list[OcrLine], image_width: float) -> list[str]:
+class NameColors:
+    """Какого цвета ник каждого игрока в чате (цвет класса). Класс у игрока один, поэтому снимки
+    голосуют: случайная ошибка на пёстром фоне не меняет цвет. Пишет поток распознавания, читает окно
+    переводов — поэтому голоса не меняются на месте, а заменяются целиком."""
+
+    def __init__(self, limit: int = 600):
+        self.limit = limit
+        self._votes: dict[str, dict[str, int]] = {}
+
+    def add(self, name_key: str, color: str) -> None:
+        if not name_key:
+            return
+        votes = dict(self._votes.get(name_key, {}))
+        votes[color] = votes.get(color, 0) + 1
+        self._votes[name_key] = votes
+        while len(self._votes) > self.limit:
+            self._votes.pop(next(iter(self._votes)))
+
+    def get(self, name_key: str) -> str | None:
+        """«#rrggbb» или None — красить ник цветом канала."""
+        votes = self._votes.get(name_key)
+        return (max(votes, key=votes.get) or None) if votes else None
+
+
+def name_span(text: str) -> tuple[int, int] | None:
+    """Где в строке чата стоит [имя автора] — номера символов внутри скобок."""
+    ends = [end for end in (text.find(": "), text.find("]:") + 1) if end > 0]
+    if not ends:
+        return None  # не заголовок: в скобках может быть и предмет
+    groups = list(_NAME_GROUP_RE.finditer(text[:min(ends)]))
+    if not groups:
+        return None
+    last = groups[-1]
+    if last.group(1).strip().lower() in CHANNEL_LABELS or _NUMBERED_LABEL_RE.match(last.group(1)):
+        return None  # скобки имени потерялись — в последних скобках канал
+    return last.start(1), last.end(1)
+
+
+def name_box(words: list[OcrWord]) -> tuple[float, float] | None:
+    """Где на снимке стоит [имя автора]: (слева, справа) — по положению прочитанных слов строки."""
+    text, places = "", []  # places — (слева, справа) для каждого символа text
+    for word in words:
+        if not word.text:
+            continue
+        if text:
+            text += " "
+            places.append((word.x, word.x))
+        step = word.w / len(word.text)
+        places += [(word.x + step * i, word.x + step * (i + 1)) for i in range(len(word.text))]
+        text += word.text
+    span = name_span(text)
+    return (places[span[0]][0], places[span[1] - 1][1]) if span else None
+
+
+def assemble_messages(lines: list[OcrLine], image_width: float, name_colors: NameColors | None = None) -> list[str]:
     """Склеивает перенесённые строки. Сообщение начинается с «[» ([Группа], [Имя] шепчет…);
     строка без «[» считается продолжением, только если предыдущая дошла до правого края
-    и цвет букв тот же (системные строки жёлтые, шёпот розовый, группа синяя…)."""
+    и цвет букв тот же (системные строки жёлтые, шёпот розовый, группа синяя…).
+    name_colors — сюда запоминаются цвета ников."""
     messages: list[str] = []
     prev_full = False
     prev_line: OcrLine | None = None
@@ -1583,6 +1642,10 @@ def assemble_messages(lines: list[OcrLine], image_width: float) -> list[str]:
             continue
         if _starts_message(text):
             messages.append(_repair_header(text))
+            if name_colors is not None and line.name_color is not None:
+                parsed = parse_line(messages[-1])
+                if parsed:
+                    name_colors.add(header_key(parsed.header), line.name_color)
         elif messages and prev_full and _same_color(prev_line, line):
             messages[-1] += " " + text
         else:
@@ -1602,21 +1665,31 @@ _HEADER_GROUP_RE = re.compile(r"\[([^\]]+)\]")
 _HEADER_VERB_RE = re.compile(r"\s+(?:шепчет|говорит|кричит|whispers|says|yells)\s*$", re.IGNORECASE)
 
 
-def header_key(header: str) -> str:
-    """Ключ автора сообщения — только имя, без канала и времени: «[Лидер группы] [Pablo-Sanguino]»
-    и «[Группа] [Pablo-Sanguino]» — один человек. Так разные люди с похожими фразами
-    («thanks for the group» / «thanks for the carry») не сливаются в одно сообщение."""
+_NUMBERED_LABEL_RE = re.compile(r"^\s*\d{1,2}\s*\.")
+
+
+def player_name(header: str) -> str:
+    """Только имя автора — без канала, времени и «говорит / шепчет» (в том числе искажённых:
+    «[Pablo] roopt» → «Pablo»). У аддонов и системных строк скобок нет — остаётся их название."""
     header = _HEADER_VERB_RE.sub("", split_timestamp(header)[1].strip())
     groups = list(_HEADER_GROUP_RE.finditer(header))
     if groups:
         last = groups[-1]
-        if last.group(1).strip().lower() in CHANNEL_LABELS and header[last.end():].strip():
+        label = last.group(1).strip()
+        if (label.lower() in CHANNEL_LABELS or _NUMBERED_LABEL_RE.match(label)) and header[last.end():].strip():
             name = header[last.end():]  # «[Лидер группы] Brann Oakley» — скобки имени потерялись
         else:
             name = last.group(1)
     else:
         name = header
-    return message_key(name)
+    return name.strip(" []")
+
+
+def header_key(header: str) -> str:
+    """Ключ автора сообщения — только имя, без канала и времени: «[Лидер группы] [Pablo-Sanguino]»
+    и «[Группа] [Pablo-Sanguino]» — один человек. Так разные люди с похожими фразами
+    («thanks for the group» / «thanks for the carry») не сливаются в одно сообщение."""
+    return message_key(player_name(header))
 
 
 def message_keys(message: str) -> tuple[str, str]:

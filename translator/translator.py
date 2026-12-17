@@ -68,7 +68,7 @@ DEBUG_IMAGE_PATH = os.path.join(DATA_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(DATA_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(DATA_DIR, "activity.log")
 
-APP_VERSION = "1.5.57"
+APP_VERSION = "1.5.59"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -120,11 +120,13 @@ DEFAULT_CONFIG = {
     "ocr_engine": "auto",
     "save_debug_capture": True,
     "overlay_geometry": "",
+    "input_geometry": "",  # своё место строки ответа; пусто — внизу окна переводов и ездит вместе с ним
     "overlay_font_size": 12,
     "fade_seconds": 30,
     "show_original": False,
     "mirror_chat": True,  # окно переводов повторяет то, что сейчас видно в чате (с переключением вкладок)
     "show_time": False,   # время у переводов (из чата или «~ЧЧ:ММ»)
+    "show_language": False,  # язык оригинала у переводов: «[Pablo] (ES): …»
     "font_family": "Segoe UI Semibold",
     "opacity": 0.92,
     "font_size": 11,
@@ -180,7 +182,9 @@ def channel_color(header: str) -> str:
     for keys, color in CHANNEL_COLORS:
         if any(key in low for key in keys):
             return color
-    return "#ffffff"
+    if core.is_yell_header(header):
+        return "#ff4040"  # «кричит» с ошибками распознавания
+    return "#ffc0c0" if _NUMBERED_CHANNEL_RE.match(header) else "#ffffff"
 
 
 def own_message_color(header: str) -> str:
@@ -229,6 +233,15 @@ def short_header(header: str) -> str:
     if match:
         header = f"{match.group(1)} {match.group(2)}"
     return header
+
+
+def speaker_parts(header: str) -> tuple[str, str, str]:
+    """Как подписать перевод: (до имени, имя, после имени) — «[», «Pablo», «]». Канала и «говорит» нет:
+    канал виден по цвету, как в игре. Твой исходящий шёпот — «→ [Marie]». Аддон — просто название."""
+    name = _REALM_RE.sub(r"\1", core.player_name(header))
+    if core.is_addon_header(header):
+        return "", name, ""
+    return ("→ [" if core.is_own_whisper(header) else "["), name, "]"
 
 
 _BRACKETS_RE = re.compile(r"\[([^\]]+)\]")
@@ -492,8 +505,9 @@ class _MonitorInfo(ctypes.Structure):
                 ("dwFlags", wintypes.DWORD)]
 
 
-def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int]:
-    """Рабочая область (без панели задач) монитора, на котором точка x, y: left, top, right, bottom."""
+def monitor_work_area(x: int, y: int, whole: bool = False) -> tuple[int, int, int, int]:
+    """Рабочая область (без панели задач; whole — вместе с ней) монитора, на котором точка x, y или
+    ближайшего к ней: left, top, right, bottom."""
     try:
         user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
         user32.MonitorFromPoint.restype = wintypes.HANDLE
@@ -502,7 +516,7 @@ def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int]:
         info = _MonitorInfo()
         info.cbSize = ctypes.sizeof(info)
         if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-            work = info.rcWork
+            work = info.rcMonitor if whole else info.rcWork
             if work.right > work.left and work.bottom > work.top:
                 return work.left, work.top, work.right, work.bottom
     except Exception:  # noqa: BLE001
@@ -569,9 +583,12 @@ class DragMover:
                "sw": ("◣", "size_ne_sw"), "se": ("◢", "size_nw_se")}
 
     def __init__(self, win: tk.Misc, handles: list[tk.Misc], grips: dict[str, tk.Misc] | None = None,
-                 min_size: tuple[int, int] = (160, 60)):
+                 min_size: tuple[int, int] = (160, 60), on_moved=None, slack: int = 0):
         self.win = win
         self.min_size = min_size
+        self.on_moved = on_moved  # вызывается при каждом сдвиге мышью
+        self.slack = slack        # на столько точек мышь может дрогнуть при щелчке — это ещё не перетаскивание
+        self._moving = False
         self._mode = "move"
         self._start = (0, 0, 0, 0, 0, 0)
         for handle in handles:
@@ -603,6 +620,7 @@ class DragMover:
 
     def _press(self, event, mode: str) -> str:
         self._mode = mode
+        self._moving = False
         self._start = (event.x_root, event.y_root, *window_rect(self.win))
         # «break»: событие не должно дойти до привязок самого окна (иначе растягивание
         # заодно двигает окно — так и был баг с уехавшим левым верхним углом).
@@ -611,6 +629,11 @@ class DragMover:
     def _drag(self, event) -> str:
         sx, sy, x, y, w, h = self._start
         dx, dy = event.x_root - sx, event.y_root - sy
+        if not self._moving and max(abs(dx), abs(dy)) < self.slack:
+            return "break"
+        self._moving = True
+        if self.on_moved is not None:
+            self.on_moved()
         if self._mode == "move":
             self.win.geometry(f"+{x + dx}+{y + dy}")
             return "break"
@@ -627,6 +650,23 @@ class DragMover:
             bottom = max(bottom + dy, top + min_h)
         self.win.geometry(f"{right - left}x{bottom - top}+{left}+{top}")
         return "break"
+
+
+def input_row_rect(own: tuple[int, int, int, int] | None, overlay: tuple[int, int, int, int], height: int,
+                   screen: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Где показать строку ответа высотой height: (x, y, ширина, высота).
+
+    own — место, куда её утащили в настройке (None — не трогали: внизу окна переводов overlay, во всю ширину).
+    Низ строки стоит на месте, список языков раскрывается вверх. screen — монитор: left, top, right, bottom."""
+    x, y, w, h = own or overlay
+    bottom = y + h
+    left, top, right, low = screen
+    if own and not (left <= x + w // 2 < right and top <= y + h // 2 < low):
+        # монитора, где она стояла, больше нет — возвращаем строку на ближайший
+        w = min(w, right - left)
+        x = min(max(x, left), right - w)
+        bottom = min(max(bottom, top + height), low)
+    return x, max(top, bottom - height), w, height
 
 
 def intersect(a: tuple[int, int, int, int] | None, b: tuple[int, int, int, int] | None):
@@ -1149,6 +1189,7 @@ class Engine:
         self.tracker = core.LanguageTracker(my_language=self.my_lang)
         self.diff = core.ChatDiff()
         self.book = core.MessageBook()  # все виденные сообщения и их переводы
+        self.name_colors = core.NameColors()  # цвета ников (классов), снятые с чата
         self._recent_readings: deque = deque(maxlen=3)  # прочтения последних снимков (для подтверждения)
         self._last_visible: list[int] = []
         # сколько ближайших снимков считать «возвращением»: после запуска программы и после паузы
@@ -1161,6 +1202,7 @@ class Engine:
         # Где на экране окно программы: если оно видно на снимках, это место
         # закрашивается перед распознаванием, чтобы не читать свои же переводы.
         self.own_window_rect: tuple[int, int, int, int] | None = None
+        self.reply_row_rect: tuple[int, int, int, int] | None = None  # открытая строка ответа на своём месте
         self._sent_lock = threading.Lock()
         # (ключ ушедшего перевода, что ты написал, язык, когда, что ушло в чат)
         self._sent: deque = deque(maxlen=30)
@@ -1535,9 +1577,14 @@ class Engine:
                 continue  # ты не в WoW — на месте чата другое окно, читать нечего
             try:
                 frame = ocr.grab(region)
-                overlap = intersect(region, self.own_window_rect) if self.config["show_in_screenshots"] else None
-                if overlap:
-                    frame.fill_rect(overlap[0] - region[0], overlap[1] - region[1], overlap[2], overlap[3])
+                if self.config["show_in_screenshots"]:
+                    row = intersect(region, self.reply_row_rect)
+                    if row and row[3] > ROW_OVER_CHAT:
+                        self._resume_grace = 3  # закроют строку — пришедшее за это время покажем как новое
+                        continue  # строка ответа закрыла сообщения: обрезанные прочитались бы как новые
+                    for overlap in (intersect(region, self.own_window_rect), row):
+                        if overlap:
+                            frame.fill_rect(overlap[0] - region[0], overlap[1] - region[1], overlap[2], overlap[3])
                 engine_before = reader.engine_name
                 started = time.perf_counter()
                 try:
@@ -1546,7 +1593,7 @@ class Engine:
                 finally:
                     if reader.engine_name != engine_before:
                         log_activity(f"распознавание текста: {reader.engine_name} ({reader.strong_error})")
-                messages = core.assemble_messages(lines, frame.width)
+                messages = core.assemble_messages(lines, frame.width, self.name_colors)
                 if not reported_ok:
                     reported_ok = True
                     self.events.put(("reader_status", True, None))
@@ -3312,9 +3359,16 @@ class BaseUI:
         r = self.root
         return (r.winfo_rootx(), r.winfo_rooty(), r.winfo_width(), r.winfo_height())
 
+    def _reply_row_rect(self) -> tuple[int, int, int, int] | None:
+        return None
+
+    def own_hwnds(self) -> set[int]:
+        return {self.hwnd()}
+
     def _track_window(self) -> None:
         try:
             self.engine.own_window_rect = self._window_rect()
+            self.engine.reply_row_rect = self._reply_row_rect()
         except tk.TclError:
             pass
         self.root.after(500, self._track_window)
@@ -3493,12 +3547,12 @@ class BaseUI:
         elif kind == "hotkey":
             if event[1] == "reply":
                 previous = event[2]
-                if previous and previous != self.hwnd():
+                if previous and previous not in self.own_hwnds():
                     self.prev_hwnd = previous
                 self.toggle_input()  # второе нажатие закрывает поле ввода, как Esc
             elif event[1] == "setup":
                 previous = event[2]
-                if previous and previous != self.hwnd() and not self.setup_mode:
+                if previous and previous not in self.own_hwnds() and not self.setup_mode:
                     self.setup_prev_hwnd = previous  # куда вернуть фокус после настройки
                 self.toggle_setup()
             elif event[1] == "history":
@@ -3547,6 +3601,11 @@ class BaseUI:
                 save_config(self.config)
                 self.show_notice("Сокращения поясняются в скобках" if self.config["explain_slang"]
                                  else "Сокращения остаются как написаны, без пояснений")
+            elif event[1] == "toggle_language":
+                self.config["show_language"] = not self.config.get("show_language", False)
+                save_config(self.config)
+                self.show_notice("У переводов виден язык: (EN), (ES)…" if self.config["show_language"]
+                                 else "Язык у переводов не показывается")
             elif event[1] == "toggle_stats":
                 self.config["anonymous_stats"] = not self.config.get("anonymous_stats", True)
                 save_config(self.config)
@@ -3656,6 +3715,7 @@ class BaseUI:
 
 KEY_COLOR = "#010203"  # этот цвет Windows делает полностью прозрачным
 MIRROR_EMPTY_GRACE = 2.5  # сек: столько держим переводы, если в чате вдруг ничего не видно
+ROW_OVER_CHAT = 24  # строка ответа заходит на чат не больше чем на строчку — остальной чат читаем дальше
 REVEAL_SECONDS = 20.0  # сколько показываются прошлые переводы по горячей клавише
 HOVER_LINGER = 0.25    # сек: мышь ушла с чата — прошлые переводы прячутся сразу (≈ один кадр)
 OUTLINE_OFFSETS = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
@@ -3669,6 +3729,8 @@ class OverlayMessage:
     ttl: float
     small: bool = False
     fade: float = 1.0  # 1 — видно полностью, 0 — погасло
+    name_at: tuple[int, int] | None = None  # где в text имя автора — оно своего цвета
+    name_color: str | None = None
 
 
 FADE_DURATION = 2.0  # сек: за сколько перевод плавно гаснет в конце
@@ -3794,10 +3856,11 @@ class OverlayUI(BaseUI):
 
         self.canvas = tk.Canvas(root, bg=KEY_COLOR, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda _e: self.redraw())
+        self.canvas.bind("<Configure>", lambda _e: self._on_overlay_resized())
 
         self._build_input()
         self._build_setup_controls()
+        root.bind("<Configure>", self._on_overlay_moved, add="+")
 
         root.update_idletasks()
         set_click_through(self.hwnd(), True)
@@ -3827,7 +3890,7 @@ class OverlayUI(BaseUI):
             self.root.deiconify()
             self.root.attributes("-topmost", True)
             self.root.lift()
-            set_click_through(self.hwnd(), not (self.setup_mode or self.input_open))
+            set_click_through(self.hwnd(), not self.setup_mode)
         else:
             self.root.withdraw()
 
@@ -3854,8 +3917,20 @@ class OverlayUI(BaseUI):
     # --- поле ввода ответа -------------------------------------------------
 
     def _build_input(self) -> None:
+        """Строка ответа — отдельное окошко: обычно стоит внизу окна переводов, но в настройке
+        её можно утащить в любое место экрана (например, к строке ввода самой игры)."""
         c = COLORS
-        self.input_frame = tk.Frame(self.root, bg=c["bg"], padx=6, pady=4)
+        self.input_own = parse_geometry(self.config.get("input_geometry", ""))  # None — внизу окна переводов
+        self.input_win = tk.Toplevel(self.root)
+        self.input_win.withdraw()
+        self.input_win.overrideredirect(True)
+        self.input_win.attributes("-topmost", True)
+        self.input_win.configure(bg=c["bg"])
+        # Alt+F4 в строке ответа закрывает только её
+        self.input_win.protocol("WM_DELETE_WINDOW", lambda: self.toggle_setup() if self.setup_mode
+                                else self.close_input(return_focus=True))
+        self.input_frame = tk.Frame(self.input_win, bg=c["bg"], padx=6, pady=4)
+        self.input_frame.pack(fill="both", expand=True)
         self.input_hint = tk.Label(self.input_frame, bg=c["bg"], fg=c["muted"], font=self.ui_font, anchor="w")
         self.input_hint.pack(fill="x")
         # Список языков — раскрывается кнопкой слева от поля (в этом же окне, фокус не уходит)
@@ -3876,6 +3951,51 @@ class OverlayUI(BaseUI):
         self.entry.bind("<Tab>", self._on_tab)
         self.bind_history_keys(self.entry)
         self.entry.bind("<FocusOut>", lambda _e: self.root.after(300, self._check_focus_lost))
+
+    def _place_input(self) -> None:
+        """Ставит строку ответа на её место; высота — по содержимому (со списком языков она выше)."""
+        self.input_frame.update_idletasks()
+        overlay = window_rect(self.root)
+        x, y, w, h = self.input_own or overlay
+        screen = monitor_work_area(x + w // 2, y + h // 2, whole=True)
+        rect = input_row_rect(self.input_own, overlay, self.input_frame.winfo_reqheight(), screen)
+        if self.setup_mode and not self.input_own:
+            # В настройке под ней видны уголки окна переводов, а кнопки настройки она не закрывает.
+            x, y, w, h = rect
+            side = self.grips["sw"].winfo_reqwidth()
+            rect = x + side, max(y, overlay[1] + self.setup_bar.winfo_reqheight()), w - 2 * side, h
+        self.input_win.geometry(rect_to_geometry(rect))
+
+    def _show_input_win(self) -> None:
+        self._place_input()
+        self.input_win.update_idletasks()
+        self.input_win.deiconify()
+        self.input_win.attributes("-topmost", True)
+        self.input_win.lift()
+        if not self.config["show_in_screenshots"]:
+            exclude_from_capture(frame_hwnd(self.input_win))
+
+    def _hide_input_win(self) -> None:
+        if user32.GetForegroundWindow() == frame_hwnd(self.input_win):
+            # Спрятать активное окно — Windows отдаст фокус кому попало, и вернуть его игре будет нельзя.
+            force_foreground(self.hwnd())
+        self.input_win.withdraw()
+
+    def _on_overlay_resized(self) -> None:
+        self._on_overlay_moved()
+        self.redraw()
+
+    def _on_overlay_moved(self, event=None) -> None:
+        """Окно переводов двигают в настройке — неотцепленная строка ответа едет вместе с ним."""
+        if (event is None or event.widget is self.root) and self.setup_mode and not self.input_own:
+            self._place_input()
+
+    def _reply_row_rect(self) -> tuple[int, int, int, int] | None:
+        """Где сейчас открыта утащенная строка ответа. Неутащенная стоит внутри окна переводов — его хватает."""
+        return window_rect(self.input_win) if self.input_open and self.input_own else None
+
+    def own_hwnds(self) -> set[int]:
+        return super().own_hwnds() | {frame_hwnd(self.input_win)}
 
     def toggle_lang_panel(self) -> None:
         """Кнопка языка: раскрыть/свернуть список языков над полем ввода."""
@@ -3921,6 +4041,7 @@ class OverlayUI(BaseUI):
             self.lang_panel.grid_columnconfigure(column, weight=1)
         self.lang_panel.pack(fill="x", pady=(2, 3), before=self.lang_button.master)
         self.lang_panel_open = True
+        self._place_input()
 
     def _toggle_more_langs(self) -> None:
         """«Ещё ▾» — раскрыть редкие языки; «Свернуть ▴» — снова только популярные."""
@@ -3929,9 +4050,12 @@ class OverlayUI(BaseUI):
         self.entry.focus_force()
 
     def _close_lang_panel(self) -> None:
+        was_open = self.lang_panel_open
         self.lang_panel.pack_forget()
         self.lang_panel_open = False
         self.lang_more_open = False
+        if was_open:
+            self._place_input()
 
     def choose_reply_language(self, code: str | None) -> None:
         """Язык ответа выбран вручную (None — авто: язык последнего сообщения)."""
@@ -3971,10 +4095,10 @@ class OverlayUI(BaseUI):
         self.translating = False
         self._update_input_hint()
         self.entry.configure(state="normal")
-        self.input_frame.place(relx=0, rely=1, anchor="sw", relwidth=1)
-        set_click_through(self.hwnd(), False)
         self.root.lift()
-        force_foreground(self.hwnd())
+        self._show_input_win()
+        self.engine.reply_row_rect = self._reply_row_rect()  # сразу: иначе её текст прочитало бы как чат
+        force_foreground(frame_hwnd(self.input_win))
         self.entry.focus_force()
         self.redraw()
 
@@ -3993,8 +4117,7 @@ class OverlayUI(BaseUI):
         self.entry.delete(0, "end")
         self.history_pos = None
         self._close_lang_panel()
-        self.input_frame.place_forget()
-        set_click_through(self.hwnd(), True)
+        self._hide_input_win()
         if return_focus:
             self.return_focus()
         elif forget_prev:
@@ -4075,6 +4198,50 @@ class OverlayUI(BaseUI):
 
         self.grips = DragMover.make_grips(self.root, bar_bg, c["fg"])
         self.mover = DragMover(self.root, [self.setup_bar, row1, grab], self.grips, min_size=(360, 140))
+        self._build_input_setup()
+
+    def _build_input_setup(self) -> None:
+        """Строка ответа в настройке: вместо поля ввода — «тяни отсюда», по бокам стрелки ширины."""
+        c = COLORS
+        bar_bg = "#1e2030"
+        self.input_setup = tk.Frame(self.input_win, bg=bar_bg, highlightthickness=1, highlightbackground=c["accent"])
+        grips = {side: tk.Label(self.input_setup, text=arrow, bg=bar_bg, fg=c["fg"], font=("Segoe UI", 13),
+                                cursor="sb_h_double_arrow", padx=3)
+                 for side, arrow in (("w", "◀"), ("e", "▶"))}
+        grips["w"].pack(side="left", fill="y")
+        grips["e"].pack(side="right", fill="y")
+        self.input_reset = tk.Button(self.input_setup, text="Вернуть на место", command=self._reset_input_place,
+                                     bg="#2a2d3d", fg=c["fg"], relief="flat", font=self.ui_font, padx=6)
+        self.input_grab = tk.Label(self.input_setup, text="✥ Строка ответа — тяни отсюда", bg=bar_bg, fg=c["fg"],
+                                   font=self.ui_font, cursor="fleur")
+        self.input_grab.pack(side="left", fill="both", expand=True)
+        self.input_mover = DragMover(self.input_win, [self.input_setup, self.input_grab], grips, min_size=(360, 30),
+                                     on_moved=self._detach_input, slack=5)
+
+    def _detach_input(self) -> None:
+        """Строку ответа потянули мышью — теперь у неё своё место, за окном переводов она не ездит."""
+        if not self.input_own:
+            self.input_own = window_rect(self.input_win)
+            self._show_input_reset()
+
+    def _reset_input_place(self) -> None:
+        self.input_own = None
+        self._show_input_reset()
+        self._place_input()
+
+    def _show_input_reset(self) -> None:
+        if self.input_own:
+            self.input_reset.pack(side="right", padx=4, before=self.input_grab)
+        else:
+            self.input_reset.pack_forget()
+        self.redraw()  # место под строкой ответа в окне переводов освободилось или снова занято
+
+    def _save_places(self) -> None:
+        """Настройка закончена — запоминаем, где стоят окно переводов и строка ответа."""
+        self.config["overlay_geometry"] = rect_to_geometry(window_rect(self.root))
+        if self.input_own:
+            self.input_own = window_rect(self.input_win)
+        self.config["input_geometry"] = rect_to_geometry(self.input_own) if self.input_own else ""
 
     def _on_icon_toggled(self) -> None:
         self.status_icon.set_enabled(self.icon_var.get())
@@ -4104,12 +4271,19 @@ class OverlayUI(BaseUI):
             self.begin_region_setup()
             self.status_icon.set_setup(True)
             self.root.lift()
+            self._show_input_reset()
+            self.input_setup.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.input_win.attributes("-alpha", 0.88)
+            self._show_input_win()
         else:
             self.setup_bar.place_forget()
             DragMover.hide_grips(self.grips)
             self.canvas.configure(bg=KEY_COLOR)
             self.root.attributes("-alpha", 1.0)
-            self.config["overlay_geometry"] = rect_to_geometry(window_rect(self.root))
+            self._save_places()
+            self._hide_input_win()
+            self.input_setup.place_forget()
+            self.input_win.attributes("-alpha", 1.0)
             set_click_through(self.hwnd(), True)
             self.status_icon.set_setup(False)
             self.end_region_setup()
@@ -4124,7 +4298,7 @@ class OverlayUI(BaseUI):
 
     def close(self) -> None:
         if self.setup_mode:
-            self.config["overlay_geometry"] = rect_to_geometry(window_rect(self.root))
+            self._save_places()
             self.status_icon.set_setup(False)
         super().close()
 
@@ -4224,33 +4398,44 @@ class OverlayUI(BaseUI):
                 continue  # погасло
             prefix = f"{entry.time_label()} " if self.config.get("show_time") else ""
             if entry.result is not None and entry.result.error:
-                text = f"{prefix}{short_header(entry.header)}: не удалось перевести — {entry.result.error}"
+                body, mark = f"не удалось перевести — {entry.result.error}", ""
                 color, small = COLORS["error"], True
-            elif entry.shown and entry.own:
-                lang = (entry.result.source_lang or "?").upper()
-                mark = "ты" if entry.result.provider == "sent" else f"ты, перевод с {lang}"
-                text = f"{prefix}{short_header(entry.header)} ({mark}): {entry.result.translated}"
-                color, small = own_message_color(entry.header), False
             elif entry.shown:
-                lang = (entry.result.source_lang or "?").upper()
-                text = f"{prefix}{short_header(entry.header)} ({lang}): {entry.result.translated}"
-                color, small = channel_color(entry.header), False
+                body, mark = entry.result.translated, self._language_mark(entry.result, entry.own)
+                color, small = (own_message_color if entry.own else channel_color)(entry.header), False
             else:
                 continue
-            signature = (short_header(entry.header), text.split(": ", 1)[-1])
+            signature = (core.header_key(entry.header), color, body)
             if signature in shown:
                 continue  # такой же перевод от того же человека уже на экране
             shown.add(signature)
-            items.append(OverlayMessage(text, color, 0, 0, small=small, fade=fade))
+            items.append(self._signed_message(prefix, entry.header, mark, body, color, small, fade))
             if self.config["show_original"] and not small:
                 items.append(OverlayMessage(f"    {entry.line.text}", COLORS["muted"], 0, 0, small=True, fade=fade))
         return items
+
+    def _language_mark(self, result: core.Translation, own: bool = False) -> str:
+        """Пометка после имени: « (EN)» — если включено «Показывать язык», « (ты)» — у своих сообщений."""
+        lang = (result.source_lang or "?").upper() if self.config.get("show_language", False) else ""
+        if own:
+            return f" (ты, перевод с {lang})" if lang and result.provider != "sent" else " (ты)"
+        return f" ({lang})" if lang else ""
+
+    def _signed_message(self, prefix: str, header: str, mark: str, body: str, color: str, small: bool = False,
+                        fade: float = 1.0, ttl: float = 0) -> OverlayMessage:
+        """«[Pablo]: …» — скобки и текст цветом канала, имя цветом класса, как в самой игре."""
+        before, name, after = speaker_parts(header)
+        start = len(prefix) + len(before)
+        text = f"{prefix}{before}{name}{after}{mark}: {body}"
+        name_color = None if small else self.engine.name_colors.get(core.header_key(header))
+        return OverlayMessage(text, color, time.time() if ttl else 0, ttl, small=small, fade=fade,
+                              name_at=(start, start + len(name)) if name_color else None, name_color=name_color)
 
     def _animate(self) -> None:
         """Плавное угасание: перерисовываем, только если что-то на экране изменилось."""
         try:
             self._check_hover(time.time())
-            signature = tuple((m.text, round(m.fade, 2)) for m in self.mirror_messages())
+            signature = tuple((m.text, m.name_color, round(m.fade, 2)) for m in self.mirror_messages())
             if signature != self._mirror_signature:
                 self._mirror_signature = signature
                 self.redraw()
@@ -4265,26 +4450,80 @@ class OverlayUI(BaseUI):
         height = max(canvas.winfo_height(), 50)
         pad = 6
         top = pad + (self.setup_bar.winfo_reqheight() if self.setup_mode else 0)
-        y = height - pad - (self.input_frame.winfo_reqheight() if self.input_open else 0)
+        # строка ответа стоит внизу этого окна (если её не утащили) — поднимаем переводы над ней
+        row_here = (self.input_open or self.setup_mode) and not self.input_own
+        y = height - pad - (self.input_frame.winfo_reqheight() if row_here else 0)
         # Сверху — зеркало чата, под ним — служебные строки (подсказки, твои ответы).
         messages = self.mirror_messages() + self.messages
         if self.setup_mode and not messages:
-            messages = [OverlayMessage("17:20 [Группа] Pablo (ES): здесь будут переводы чата", "#aaaaff", 0, 0)]
+            messages = [OverlayMessage("[Pablo]: здесь будут переводы чата", "#aaaaff", 0, 0,
+                                       name_at=(1, 6), name_color="#3fc7eb")]
         wrap = width - 2 * pad - 4
         for msg in reversed(messages):
-            font = self.small_font if msg.small else self.font
-            # Угасание: цвет темнеет, а под конец пропадает и обводка.
-            color = msg.color if msg.fade >= 1 else blend_color(msg.color, "#1a1a1a", 1 - msg.fade)
-            if msg.fade > 0.4:
-                for dx, dy in OUTLINE_OFFSETS:
-                    canvas.create_text(pad + dx, y + dy, text=msg.text, fill="#000000", font=font,
-                                       anchor="sw", width=wrap, tags=("msg", "outline"))
-            item = canvas.create_text(pad, y, text=msg.text, fill=color, font=font,
-                                      anchor="sw", width=wrap, tags=("msg",))
-            x1, y1, x2, y2 = canvas.bbox(item)
-            y -= (y2 - y1) + 3
+            y -= self._draw_message(msg, pad, y, wrap) + 3
             if y < top:
                 break
+
+    def _draw_message(self, msg: OverlayMessage, x: int, y: int, wrap: int) -> int:
+        """Рисует сообщение снизу вверх от y и возвращает его высоту."""
+        font = self.small_font if msg.small else self.font
+
+        def faded(color: str) -> str:
+            # Угасание: цвет темнеет, а под конец пропадает и обводка.
+            return color if msg.fade >= 1 else blend_color(color, "#1a1a1a", 1 - msg.fade)
+
+        first, rest = self._split_first_line(msg, font, wrap)
+        height = 0
+        if rest:
+            _x1, y1, _x2, y2 = self._draw_text(x, y, rest, faded(msg.color), font, wrap, msg.fade)
+            height = y2 - y1
+        # Обводка всех кусков строки — раньше букв: иначе чёрный край имени ложился бы на скобки.
+        pieces, left = [], x
+        for text, color in first:
+            pieces.append((left, text, color))
+            left += font.measure(text)
+        if msg.fade > 0.4:
+            for piece_x, text, _color in pieces:
+                self._draw_outline(piece_x, y - height, text, font, 0)
+        for piece_x, text, color in pieces:
+            self.canvas.create_text(piece_x, y - height, text=text, fill=faded(color), font=font, anchor="sw",
+                                    tags=("msg",))
+        return height + (font.metrics("linespace") if first else 0)
+
+    @staticmethod
+    def _split_first_line(msg: OverlayMessage, font: tkfont.Font, wrap: int) -> tuple[list[tuple[str, str]], str]:
+        """(куски первой строки со своими цветами, остальной текст). Холст рисует текст одним цветом, поэтому
+        строку с цветным именем делим сами; остальное переносит сам холст. Без цветного имени первой строки нет."""
+        if not msg.name_at or not msg.name_color:
+            return [], msg.text
+        start, end = msg.name_at
+        text = msg.text.replace("\n", " ")
+        before, name, after = text[:start], text[start:end], text[end:]
+        room = wrap - font.measure(before) - font.measure(name)
+        if room < font.measure(after[:2]):
+            return [], msg.text  # имя шире окна — пусть переносится как обычный текст
+        cut = len(after)
+        while font.measure(after[:cut]) > room:
+            space = after.rfind(" ", 0, cut)
+            if space <= 0:  # первое же слово длиннее строки — режем по буквам
+                while cut > 1 and font.measure(after[:cut]) > room:
+                    cut -= 1
+                break
+            cut = space
+        pieces = [(before, msg.color), (name, msg.name_color), (after[:cut], msg.color)]
+        return [piece for piece in pieces if piece[0]], after[cut:].lstrip()
+
+    def _draw_outline(self, x: int, y: int, text: str, font: tkfont.Font, wrap: int) -> None:
+        for dx, dy in OUTLINE_OFFSETS:
+            self.canvas.create_text(x + dx, y + dy, text=text, fill="#000000", font=font, anchor="sw",
+                                    width=wrap, tags=("msg", "outline"))
+
+    def _draw_text(self, x: int, y: int, text: str, color: str, font: tkfont.Font, wrap: int,
+                   fade: float) -> tuple[int, int, int, int]:
+        if fade > 0.4:
+            self._draw_outline(x, y, text, font, wrap)
+        return self.canvas.bbox(self.canvas.create_text(x, y, text=text, fill=color, font=font, anchor="sw",
+                                                        width=wrap, tags=("msg",)))
 
     # --- реакции на события ------------------------------------------------
 
@@ -4293,8 +4532,11 @@ class OverlayUI(BaseUI):
             return  # перевод уже показан в зеркале чата
         timestamp, header = core.split_timestamp(line.header)
         prefix = f"{timestamp[:5]} " if timestamp else time.strftime("~%H:%M ")
-        lang = (result.source_lang or "?").upper()
-        self.add_message(f"{prefix}{short_header(header)} ({lang}): {result.translated}", channel_color(header))
+        ttl = float(self.config["fade_seconds"]) or 30.0
+        self.messages.append(self._signed_message(prefix, header, self._language_mark(result), result.translated,
+                                                  channel_color(header), ttl=ttl))
+        del self.messages[:-60]
+        self.redraw()
         if self.config["show_original"]:
             self.add_message(f"    {line.text}", COLORS["muted"], small=True)
 
@@ -4494,8 +4736,17 @@ class WindowUI(BaseUI):
     def show_incoming(self, line, result) -> None:
         timestamp, header = core.split_timestamp(line.header)
         prefix = f"{timestamp[:5]} " if timestamp else time.strftime("~%H:%M ")
-        self._write([(f"{prefix}{header}  ", "header"), (f"{(result.source_lang or '?').upper()}\n", "lang"),
+        before, name, after = speaker_parts(header)
+        color = channel_color(header)
+        lang = f"  {(result.source_lang or '?').upper()}" if self.config.get("show_language", False) else ""
+        self._write([(prefix, "muted"), (before, self._color_tag(color)),
+                     (name, self._color_tag(self.engine.name_colors.get(core.header_key(header)) or color)),
+                     (after, self._color_tag(color)), (f"{lang}\n", "lang"),
                      (f"{result.translated}\n", "text"), (f"{line.text}\n", "orig")])
+
+    def _color_tag(self, color: str) -> str:
+        self.log.tag_configure(color, foreground=color, font=("Segoe UI", max(int(self.config["font_size"]) - 2, 8)))
+        return color
 
     def show_incoming_error(self, line, result) -> None:
         self._write([(f"{line.header}: {line.text}\n", "header"),
@@ -4557,6 +4808,21 @@ def strong_ocr_selftest() -> str:
         return f"сильное распознавание (PP-OCR): ОШИБКА {exc!r}"
 
 
+def name_color_selftest() -> str:
+    """Цвет ника на нарисованной строке: ошибка здесь остановила бы чтение чата целиком."""
+    try:
+        import ocr
+        width, height, mage = 120, 16, (235, 199, 63, 255)  # BGRA: цвет мага
+        dark, edge = (20, 20, 20, 255), (0, 0, 0, 255)
+        letters = [edge, mage, mage, edge, dark, dark] * (width // 6)
+        rows = [letters if 3 <= y < 13 else [dark] * width for y in range(height)]
+        frame = ocr.Frame(width, height, bytearray(value for row in rows for pixel in row for value in pixel))
+        color = ocr.name_color(frame, core.OcrLine("[Pablo]: hi", 0, width, 0, height, name_box=(0, width)))
+        return "цвет ника: ок" if color == "#3fc7eb" else f"цвет ника: ОШИБКА ({color})"
+    except Exception as exc:
+        return f"цвет ника: ОШИБКА {exc!r}"
+
+
 def chat_pipeline_selftest() -> str:
     """Разбор строк чата без сети: ловит модули, которых нет в сборке (как unicodedata в 1.5.41)."""
     try:
@@ -4596,6 +4862,7 @@ def run_selftest() -> None:
         report.append(f"OCR Windows: ОШИБКА {exc!r}")
     report.append(strong_ocr_selftest())
     report.append(chat_pipeline_selftest())
+    report.append(name_color_selftest())
     config = load_config()
     chain = core.ProviderChain(deepl_key_fn=lambda: str(config.get("deepl_key", "")).strip())
     working = 0

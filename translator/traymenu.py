@@ -777,6 +777,8 @@ class TrayMenu:
                   action=lambda: self._do("toggle_channel_prefix"))
         self._row("История при наведении мыши", switch=cfg.get("reveal_on_hover", True),
                   action=lambda: self._do("toggle_reveal_hover"))
+        self._row("Показывать язык сообщения", switch=cfg.get("show_language", False), hint="(EN)",
+                  action=lambda: self._do("toggle_language"))
         self._section("Программа")
         if not h.get("store"):
             self._row("Обновлять автоматически", switch=cfg.get("auto_update", True),
