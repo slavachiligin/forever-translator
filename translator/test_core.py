@@ -1579,3 +1579,48 @@ class ClipImageTest(unittest.TestCase):
         for i in range(10):
             dialog.add_file(f"{i}.txt", b"t")
         self.assertEqual(len(dialog.files), t.FEEDBACK_MAX_FILES)
+
+
+class LayoutIndicatorTest(unittest.TestCase):
+    """Индикатор раскладки «РУС»/«ENG»: только читает раскладку у Windows, по умолчанию выключен."""
+
+    def test_off_by_default(self):
+        import translator as t
+        self.assertFalse(t.DEFAULT_CONFIG["show_layout_indicator"])
+        self.assertEqual(t.DEFAULT_CONFIG["layout_indicator_geometry"], "")
+
+    def test_labels(self):
+        import translator as t
+        self.assertEqual(t.layout_label(0x0419), "РУС")
+        self.assertEqual(t.layout_label(0x0409), "ENG")
+        self.assertEqual(t.layout_label(0x0809), "ENG")  # английская (Великобритания)
+        self.assertEqual(t.layout_label(0x0422), "УКР")
+        self.assertEqual(t.layout_label(0x0407, "deu"), "DEU")
+        self.assertEqual(t.layout_label(0x0415, "pol"), "POL")
+        self.assertEqual(t.layout_label(0x0415), "?")
+
+    def test_labels_from_windows(self):
+        import translator as t
+        self.assertEqual(t.hkl_label(0x04190419), "РУС")
+        self.assertEqual(t.hkl_label(0x04090409), "ENG")
+        self.assertEqual(t.hkl_label(0x04070407), "DEU")  # код языка спрашиваем у Windows
+        self.assertIsInstance(t.current_layout_label(), str)
+
+    def test_font_fits_box(self):
+        import translator as t
+        measure = lambda px: px * 2  # надпись из трёх букв — примерно вдвое шире своей высоты
+        self.assertEqual(t.fit_font_px(44, 24, measure), 14)
+        self.assertEqual(t.fit_font_px(30, 24, measure), 11)  # узкий — шрифт меньше
+        self.assertEqual(t.fit_font_px(200, 100, measure), 60)  # растянули — крупнее
+        self.assertEqual(t.fit_font_px(10, 8, measure), 6)
+
+    def test_saved_place_allows_small_box(self):
+        import types
+        import translator as t
+        stub = types.SimpleNamespace(config={"layout_indicator_geometry": "30x16+-1900+1400"},
+                                     MIN_SIZE=t.LayoutIndicator.MIN_SIZE)
+        self.assertEqual(t.LayoutIndicator._saved_rect(stub), (-1900, 1400, 30, 16))
+        stub.config["layout_indicator_geometry"] = "5x5+10+10"
+        self.assertIsNone(t.LayoutIndicator._saved_rect(stub))
+        stub.config["layout_indicator_geometry"] = ""
+        self.assertIsNone(t.LayoutIndicator._saved_rect(stub))

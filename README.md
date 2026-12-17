@@ -45,6 +45,9 @@ command (`/p`, `/ra`, `/w Name`) — you paste it and press Enter yourself.
   "mockery". Explanations in brackets are optional — or keep abbreviations exactly as written.
 - **Reply translation.** Write in Russian, get the reply in the language of your group or whisper partner,
   ready to paste into the right channel.
+- **Keyboard layout indicator (optional, off by default).** A small «РУС»/«ENG» box over the game shows
+  the current keyboard layout, so you see it before typing in chat. It only reads the layout from Windows
+  and never switches it.
 - **Several translators.** Yandex Translate and Google Translate out of the box, plus MyMemory and DeepL.
   Optionally **Google Gemini** with your own free API key — it receives a few previous lines as context and
   translates chat the way a player would. If one service is slow or down, the next one takes over.

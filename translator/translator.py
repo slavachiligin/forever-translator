@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.59"
+APP_VERSION = "1.5.60"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -108,6 +108,8 @@ DEFAULT_CONFIG = {
     "show_in_screenshots": True,
     "show_status_icon": True,
     "status_icon_geometry": "",
+    "show_layout_indicator": False,  # прямоугольник «РУС»/«ENG» поверх WoW — по умолчанию выключен
+    "layout_indicator_geometry": "",
     "hide_when_not_in_game": True,
     "ocr_interval": 0.8,
     # auto — сильное распознавание (PP-OCR, офлайн), при сбое — встроенное в Windows; windows — только оно
@@ -709,6 +711,53 @@ def find_game_window() -> int | None:
     return found[0] if found else None
 
 
+# --- раскладка клавиатуры: только узнаём у Windows, ничего не переключаем ----
+
+user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+user32.GetKeyboardLayout.restype = ctypes.c_void_p  # HKL: в младшем слове — язык раскладки
+kernel32.GetLocaleInfoW.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPWSTR, ctypes.c_int]
+kernel32.GetLocaleInfoW.restype = ctypes.c_int
+LOCALE_SISO639LANGNAME2 = 0x67  # трёхбуквенный код языка: deu, pol, fra
+
+# Как на значке языка у часов в русской Windows; остальные языки — трёхбуквенным кодом (DEU, POL…)
+LAYOUT_LABELS = {0x19: "РУС", 0x09: "ENG", 0x22: "УКР", 0x23: "БЕЛ", 0x3F: "КАЗ"}
+
+
+def layout_label(langid: int, iso3: str = "") -> str:
+    """Подпись раскладки по её языку (LANGID из HKL): «РУС», «ENG», для прочих — «DEU», «POL»…"""
+    primary = langid & 0x3FF
+    if primary in LAYOUT_LABELS:
+        return LAYOUT_LABELS[primary]
+    code = "".join(ch for ch in iso3 if ch.isalpha())[:3].upper()
+    return code or "?"
+
+
+def hkl_label(hkl: int) -> str:
+    """Подпись раскладки по её HKL (то, что отдаёт GetKeyboardLayout)."""
+    langid = hkl & 0xFFFF
+    iso3 = ""
+    if langid & 0x3FF not in LAYOUT_LABELS:
+        buffer = ctypes.create_unicode_buffer(9)
+        if kernel32.GetLocaleInfoW(langid, LOCALE_SISO639LANGNAME2, buffer, len(buffer)):
+            iso3 = buffer.value
+    return layout_label(langid, iso3)
+
+
+def current_layout_label() -> str:
+    """Раскладка активного окна (WoW или строки ответа самой программы). Пусто — Windows не ответила."""
+    hwnd = user32.GetForegroundWindow()
+    thread = user32.GetWindowThreadProcessId(hwnd, None) if hwnd else 0
+    hkl = user32.GetKeyboardLayout(thread) if thread else None
+    return hkl_label(hkl) if hkl else ""
+
+
+def fit_font_px(width: int, height: int, measure, pad: int = 4) -> int:
+    """Самый крупный шрифт (высота в точках экрана), с которым надпись влезает в прямоугольник
+    width×height; measure(размер) — ширина надписи этим шрифтом."""
+    px = max(6, int(height * 0.6))
+    while px > 6 and measure(px) > width - 2 * pad:
+        px -= 1
+    return px
 
 
 # --- автозапуск вместе с Windows (HKCU\...\Run, без прав администратора) -------
@@ -1175,6 +1224,7 @@ class Engine:
         # закрашивается перед распознаванием, чтобы не читать свои же переводы.
         self.own_window_rect: tuple[int, int, int, int] | None = None
         self.reply_row_rect: tuple[int, int, int, int] | None = None  # открытая строка ответа на своём месте
+        self.indicator_rect: tuple[int, int, int, int] | None = None  # индикатор раскладки, пока он виден
         self._sent_lock = threading.Lock()
         # (ключ ушедшего перевода, что ты написал, язык, когда, что ушло в чат)
         self._sent: deque = deque(maxlen=30)
@@ -1554,7 +1604,9 @@ class Engine:
                     if row and row[3] > ROW_OVER_CHAT:
                         self._resume_grace = 3  # закроют строку — пришедшее за это время покажем как новое
                         continue  # строка ответа закрыла сообщения: обрезанные прочитались бы как новые
-                    for overlap in (intersect(region, self.own_window_rect), row):
+                    # индикатор раскладки поставили на чат — «РУС» не должно прочитаться как текст сообщения
+                    for overlap in (intersect(region, self.own_window_rect), intersect(region, self.indicator_rect),
+                                    row):
                         if overlap:
                             frame.fill_rect(overlap[0] - region[0], overlap[1] - region[1], overlap[2], overlap[3])
                 engine_before = reader.engine_name
@@ -3783,6 +3835,144 @@ class StatusIcon:
         return window_rect(self.win) if self.win.winfo_viewable() else None
 
 
+class LayoutIndicator:
+    """Текущая раскладка клавиатуры («РУС», «ENG») — маленький прямоугольник поверх WoW.
+
+    Только показывает: раскладку программа узнаёт у Windows, как значок языка у часов, ничего
+    не нажимает и в игру не отправляет. Виден, только когда активно окно WoW (или строка ответа
+    самой программы — тогда показывает её раскладку). По умолчанию выключен: галочка «раскладка»
+    в настройке; там же его можно утащить куда угодно и растянуть за уголок ◢ — надпись растёт с ним.
+    """
+
+    BG = "#101118"
+    MIN_SIZE = (24, 14)
+    DEFAULT_SIZE = (44, 24)
+    POLL_MS = 200  # раскладка меняется по Alt+Shift — подпись должна успеть до первой буквы
+
+    def __init__(self, root: tk.Tk, config: dict, default_pos, on_rect=None):
+        self.config = config
+        self.default_pos = default_pos  # (ширина, высота) → (x, y): где поставить в первый раз
+        self.on_rect = on_rect or (lambda rect: None)  # где он сейчас виден (None — спрятан): чтение чата его закрасит
+        self.setup = False
+        self.shown = False
+        self.placed = False
+        self.label = ""
+        self.win = tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.92)
+        self.win.configure(bg=self.BG)
+        self.canvas = tk.Canvas(self.win, bg=self.BG, highlightthickness=1,
+                                highlightbackground=COLORS["border"], bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.font = tkfont.Font(root=root, family="Segoe UI Semibold", size=-13)
+        self._measure_font = tkfont.Font(root=root, family="Segoe UI Semibold", size=-13)
+        self.grip = tk.Label(self.win, text="◢", bg=self.BG, fg=COLORS["fg"], font=("Segoe UI", 6),
+                             cursor="size_nw_se", padx=0, pady=0, bd=0)
+        self.mover = DragMover(self.win, [self.canvas], {"se": self.grip}, min_size=self.MIN_SIZE)
+        self.canvas.bind("<Configure>", lambda _e: self.draw())
+        self.win.after(self.POLL_MS, self._poll)
+
+    def enabled(self) -> bool:
+        return bool(self.config.get("show_layout_indicator"))
+
+    def _saved_rect(self) -> tuple[int, int, int, int] | None:
+        match = _GEOMETRY_RE.match(self.config.get("layout_indicator_geometry") or "")
+        if not match:
+            return None
+        w, h, x, y = map(int, match.groups())
+        return (x, y, w, h) if w >= self.MIN_SIZE[0] and h >= self.MIN_SIZE[1] else None
+
+    def _place(self) -> None:
+        rect = self._saved_rect()
+        if rect is None:
+            w, h = self.DEFAULT_SIZE
+            rect = (*self.default_pos(w, h), w, h)
+        self.win.geometry(rect_to_geometry(rect))
+        self.placed = True
+
+    def _remember(self) -> None:
+        if self.shown and self.placed:
+            self.config["layout_indicator_geometry"] = rect_to_geometry(window_rect(self.win))
+
+    def _wanted(self) -> bool:
+        return self.enabled() and (self.setup or game_is_active())
+
+    def _show(self, show: bool) -> None:
+        if show == self.shown:
+            return
+        self.shown = show
+        if not show:
+            self.win.withdraw()
+            self.on_rect(None)
+            return
+        if not self.placed:
+            self._place()
+        self.win.deiconify()
+        self.win.attributes("-topmost", True)
+        self.win.lift()
+        set_click_through(frame_hwnd(self.win), not self.setup)
+        if not self.config.get("show_in_screenshots", True):
+            exclude_from_capture(frame_hwnd(self.win))
+        self.win.update_idletasks()
+        self.on_rect(window_rect(self.win))
+
+    def _refresh_label(self) -> None:
+        label = current_layout_label()
+        if label and label != self.label:
+            self.label = label
+            self.draw()
+
+    def _poll(self) -> None:
+        try:
+            show = self._wanted()
+            if show:
+                self._refresh_label()  # подпись — до показа, чтобы не мелькнула старая
+            self._show(show)
+        except Exception:
+            log_error(traceback.format_exc())
+        self.win.after(self.POLL_MS if self.enabled() else 1000, self._poll)
+
+    def _measure(self, text: str, px: int) -> int:
+        self._measure_font.configure(size=-px)
+        return self._measure_font.measure(text)
+
+    def draw(self) -> None:
+        canvas = self.canvas
+        canvas.delete("all")
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w < 8 or h < 8:
+            return
+        text = self.label or "…"
+        self.font.configure(size=-fit_font_px(w, h, lambda px: self._measure(text, px)))
+        canvas.create_text(w // 2, h // 2, text=text, fill=COLORS["fg"], font=self.font)
+
+    def set_enabled(self, enabled: bool) -> None:
+        if not enabled:
+            self._remember()
+        self.config["show_layout_indicator"] = enabled
+        if enabled:
+            self._refresh_label()
+        self._show(self._wanted())
+
+    def set_setup(self, on: bool) -> None:
+        if not on and self.setup:
+            self._remember()
+        self.setup = on
+        self.canvas.configure(cursor="fleur" if on else "",
+                              highlightbackground=COLORS["accent"] if on else COLORS["border"])
+        if on:
+            self.grip.place(relx=1, rely=1, anchor="se")
+            self.grip.lift()
+        else:
+            self.grip.place_forget()
+        if self.shown:
+            set_click_through(frame_hwnd(self.win), not on)
+            self.on_rect(window_rect(self.win))  # его могли передвинуть
+        self._show(self._wanted())
+
+
 class OverlayUI(BaseUI):
     def __init__(self, root: tk.Tk, config: dict, engine: Engine, events: queue.Queue):
         super().__init__(root, config, engine, events)
@@ -3824,6 +4014,8 @@ class OverlayUI(BaseUI):
 
         ox, oy, ow, _ = window_rect(root)
         self.status_icon = StatusIcon(root, config, self.small_font, default_pos=(ox + ow - 60, oy))
+        self.layout_indicator = LayoutIndicator(root, config, self._layout_default_pos,
+                                                on_rect=lambda rect: setattr(engine, "indicator_rect", rect))
         self.game_visible = True
         self.root.after(500, self._check_game_focus)
         self.root.after(150, self._animate)
@@ -3863,6 +4055,14 @@ class OverlayUI(BaseUI):
         except Exception:
             log_error(traceback.format_exc())
         self.root.after(500, self._check_game_focus)
+
+    def _layout_default_pos(self, width: int, height: int) -> tuple[int, int]:
+        """Где впервые появится индикатор раскладки: справа от низа чата — рядом со строкой ввода игры."""
+        region = parse_geometry(self.config.get("chat_region", "")) or window_rect(self.root)
+        x, y, w, h = region
+        x, y = x + w + 6, y + h - height
+        left, top, right, bottom = monitor_work_area(x, y, whole=True)
+        return max(left, min(x, right - width)), max(top, min(y, bottom - height))
 
     def _default_geometry(self) -> str:
         screen_w = self.root.winfo_screenwidth()
@@ -4142,6 +4342,16 @@ class OverlayUI(BaseUI):
         self.time_var = tk.BooleanVar(value=bool(self.config.get("show_time")))
         tk.Checkbutton(row3, text="время у сообщений", variable=self.time_var, command=self._on_time_toggled,
                        **check).pack(side="left", padx=4)
+        self.layout_var = tk.BooleanVar(value=bool(self.config.get("show_layout_indicator")))
+        layout_check = dict(text="раскладка", variable=self.layout_var,
+                            command=lambda: self.layout_indicator.set_enabled(self.layout_var.get()), **check)
+        self.layout_check = tk.Checkbutton(row3, **layout_check)
+        self.layout_check.pack(side="left", padx=4)
+        # Узкое окно переводов: «раскладка» не влезает в ряд — тогда она на своей строке (см. _fit_setup_rows).
+        self.row3, self._row3_need, self._row3_wrapped = row3, 0, False
+        self.row3_wrap = tk.Frame(self.setup_bar, bg=bar_bg)
+        tk.Checkbutton(self.row3_wrap, **layout_check).pack(side="left", padx=(0, 4))
+        self.setup_bar.bind("<Configure>", self._fit_setup_rows, add="+")
         # Четвёртый ряд: куда уходит ответ и клавиши.
         row4 = tk.Frame(self.setup_bar, bg=bar_bg)
         row4.pack(fill="x", pady=(3, 0))
@@ -4153,7 +4363,8 @@ class OverlayUI(BaseUI):
                   relief="flat", font=self.ui_font, padx=6).pack(side="right")
 
         self.grips = DragMover.make_grips(self.root, bar_bg, c["fg"])
-        self.mover = DragMover(self.root, [self.setup_bar, row1, grab], self.grips, min_size=(360, 140))
+        # Высота не меньше 170: в узком окне полоса настройки — в 5 рядов (галочка «раскладка» на своей строке).
+        self.mover = DragMover(self.root, [self.setup_bar, row1, grab], self.grips, min_size=(360, 170))
         self._build_input_setup()
 
     def _build_input_setup(self) -> None:
@@ -4199,6 +4410,21 @@ class OverlayUI(BaseUI):
             self.input_own = window_rect(self.input_win)
         self.config["input_geometry"] = rect_to_geometry(self.input_own) if self.input_own else ""
 
+    def _fit_setup_rows(self, _event=None) -> None:
+        if not self._row3_need:
+            self._row3_need = self.row3.winfo_reqwidth()  # все три галочки в одном ряду
+        room = self.setup_bar.winfo_width() - 2 * int(self.setup_bar.cget("padx"))
+        wrap = room < self._row3_need
+        if wrap == self._row3_wrapped:
+            return
+        self._row3_wrapped = wrap
+        if wrap:
+            self.layout_check.pack_forget()
+            self.row3_wrap.pack(fill="x", pady=(3, 0), after=self.row3)
+        else:
+            self.row3_wrap.pack_forget()
+            self.layout_check.pack(side="left", padx=4)
+
     def _on_icon_toggled(self) -> None:
         self.status_icon.set_enabled(self.icon_var.get())
 
@@ -4226,6 +4452,7 @@ class OverlayUI(BaseUI):
             set_click_through(self.hwnd(), False)
             self.begin_region_setup()
             self.status_icon.set_setup(True)
+            self.layout_indicator.set_setup(True)
             self.root.lift()
             self._show_input_reset()
             self.input_setup.place(relx=0, rely=0, relwidth=1, relheight=1)
@@ -4242,6 +4469,7 @@ class OverlayUI(BaseUI):
             self.input_win.attributes("-alpha", 1.0)
             set_click_through(self.hwnd(), True)
             self.status_icon.set_setup(False)
+            self.layout_indicator.set_setup(False)
             self.end_region_setup()
             if return_focus:
                 self.return_focus_after_setup()
@@ -4256,6 +4484,7 @@ class OverlayUI(BaseUI):
         if self.setup_mode:
             self._save_places()
             self.status_icon.set_setup(False)
+            self.layout_indicator.set_setup(False)
         super().close()
 
     # --- сообщения ---------------------------------------------------------
@@ -4855,6 +5084,12 @@ def run_selftest() -> None:
         report.append("окна (Tk): ок")
     except Exception as exc:
         report.append(f"окна (Tk): ОШИБКА {exc!r}")
+    try:
+        hkl = user32.GetKeyboardLayout(0)
+        report.append(f"раскладка клавиатуры: ок ({hkl_label(hkl)})" if hkl else
+                      "раскладка клавиатуры: Windows не ответила")
+    except Exception as exc:
+        report.append(f"раскладка клавиатуры: ОШИБКА {exc!r}")
     report.append(f"значок для трея: {'ок' if os.path.exists(resource_path('icon.ico')) else 'НЕ НАЙДЕН'}")
     try:
         ok = hashlib.sha256(b"abc").hexdigest().startswith("ba7816bf")
