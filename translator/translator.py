@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.60"
+APP_VERSION = "1.5.61"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -106,7 +106,8 @@ DEFAULT_CONFIG = {
     "translate_numbered_channels": False,
     "chat_region": "",
     "show_in_screenshots": True,
-    "show_status_icon": True,
+    "show_status_icon": False,  # значок «● FT» поверх игры — по умолчанию выключен (с 1.5.61)
+    "status_icon_off_once": False,  # значок уже один раз выключили при обновлении (см. load_config)
     "status_icon_geometry": "",
     "show_layout_indicator": False,  # прямоугольник «РУС»/«ENG» поверх WoW — по умолчанию выключен
     "layout_indicator_geometry": "",
@@ -343,6 +344,13 @@ def load_config() -> dict:
     except (OSError, ValueError) as exc:
         log_error(f"config.json не прочитан: {exc}")
     config.pop("wow_path", None)  # от старой версии, читавшей файл чата
+    if not config.get("status_icon_off_once"):
+        # 1.5.61: значок «● FT» стал по умолчанию выключен — один раз выключаем его и у тех, кто поставил
+        # программу раньше. Кто включит его снова галочкой «значок FT», у того он так и останется.
+        config["show_status_icon"] = False
+        config["status_icon_off_once"] = True
+        if os.path.exists(CONFIG_PATH):
+            save_config(config)
     choices_path = os.path.join(APP_DIR, "install_choices.json")  # выбор в окне установки (статистика)
     if os.path.exists(choices_path):
         try:

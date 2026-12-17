@@ -1624,3 +1624,41 @@ class LayoutIndicatorTest(unittest.TestCase):
         self.assertIsNone(t.LayoutIndicator._saved_rect(stub))
         stub.config["layout_indicator_geometry"] = ""
         self.assertIsNone(t.LayoutIndicator._saved_rect(stub))
+
+
+class StatusIconOffTest(unittest.TestCase):
+    """С 1.5.61 значок «● FT» по умолчанию выключен и один раз выключается у тех, кто поставил программу раньше."""
+
+    def _load(self, saved):
+        import json, tempfile
+        import translator as t
+        folder = tempfile.mkdtemp()
+        path = os.path.join(folder, "config.json")
+        if saved is not None:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(saved, fh)
+        old = t.CONFIG_PATH
+        t.CONFIG_PATH = path
+        try:
+            config = t.load_config()
+            stored = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else None
+        finally:
+            t.CONFIG_PATH = old
+        return config, stored
+
+    def test_new_install(self):
+        import translator as t
+        self.assertFalse(t.DEFAULT_CONFIG["show_status_icon"])
+        config, _ = self._load(None)
+        self.assertFalse(config["show_status_icon"])
+
+    def test_turned_off_once_for_old_installs(self):
+        config, stored = self._load({"show_status_icon": True, "install_id": "x"})
+        self.assertFalse(config["show_status_icon"])
+        self.assertTrue(config["status_icon_off_once"])
+        self.assertFalse(stored["show_status_icon"])  # сразу записано: не включится обратно при следующем запуске
+        self.assertEqual(stored["install_id"], "x")
+
+    def test_turned_on_again_stays_on(self):
+        config, stored = self._load({"show_status_icon": True, "status_icon_off_once": True, "install_id": "x"})
+        self.assertTrue(config["show_status_icon"])
