@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.62"
+APP_VERSION = "1.5.63"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -1679,6 +1679,9 @@ class Engine:
                 if not similar_before:
                     continue
                 line = core.best_reading(similar_before + [line])
+                # ник потерял букву во всех прочтениях, а игрок только что писал — берём его полный ник
+                known = [core.player_name(entry.header) for entry in self.book.recent(150)]
+                line = dataclasses.replace(line, header=core.restore_clipped_name(line.header, known))
             entry, created = self.book.lookup(line, now)
             retry = (entry.state == "done" and entry.result is not None and entry.result.error
                      and now - entry.done_at > 20)

@@ -1704,3 +1704,29 @@ class ChatAbbreviationsTest(unittest.TestCase):
             self.assertEqual(wowslang.protect_incoming(text, keep_all=True)[1], [], text)
         self.assertEqual(wowslang.protect_incoming("lfm tank wts", keep_all=True)[1], ["lfm", "wts"])
         self.assertEqual(wowslang.protect_incoming("afk 5 min, gg", keep_all=True)[1], ["afk", "gg"])
+
+
+class ClippedNameTest(unittest.TestCase):
+    """Ник, у которого распознавание потеряло букву («[ira Holt]»), не должен попасть в перевод."""
+
+    def test_best_reading_takes_full_name(self):
+        clipped = core.ChatLine("[Рейд] [ira Holt]", "ye perfect", False)
+        full = core.ChatLine("[Рейд] [Mira Holt]", "ye perfect", False)
+        self.assertEqual(core.best_reading([clipped, full]).header, "[Рейд] [Mira Holt]")
+        self.assertEqual(core.best_reading([full, clipped]).header, "[Рейд] [Mira Holt]")
+        three = [core.ChatLine("[Рейд] [ira Holt]", "need healer or dps?", False),
+                 core.ChatLine("[Рейд] [Mira Holt]", "need heaier or dps", False),
+                 core.ChatLine("[Рейд] [ira Holt]", "need healer or dps?", False)]
+        best = core.best_reading(three)
+        self.assertEqual((best.header, best.text), ("[Рейд] [Mira Holt]", "need healer or dps?"))
+
+    def test_restore_from_recent_authors(self):
+        known = ["Mira Holt", "Pablo", "Hans"]
+        self.assertEqual(core.restore_clipped_name("[Рейд] [ira Holt]", known), "[Рейд] [Mira Holt]")
+        self.assertEqual(core.restore_clipped_name("[Рейд] [Mira Hol]", known), "[Рейд] [Mira Holt]")
+        self.assertEqual(core.restore_clipped_name("[Рейд] [Mira Holt]", known), "[Рейд] [Mira Holt]")
+        self.assertEqual(core.restore_clipped_name("[Рейд] [Mira Holt]", ["ira Holt"]), "[Рейд] [Mira Holt]")
+        self.assertEqual(core.restore_clipped_name("[Группа] [ans]", known), "[Группа] [ans]")  # короткий
+        self.assertEqual(core.restore_clipped_name("[Рейд] [ira Holt]", ["Mira Holt", "Kira Holt"]),
+                         "[Рейд] [ira Holt]")  # двое похожих — не угадываем
+        self.assertEqual(core.restore_clipped_name("[Рейд] [Brann]", known), "[Рейд] [Brann]")

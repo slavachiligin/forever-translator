@@ -1752,16 +1752,43 @@ def same_message(a: tuple[str, str], b: tuple[str, str], threshold: float = 0.85
 
 def best_reading(lines: list[ChatLine]) -> ChatLine:
     """Из нескольких прочтений одного сообщения — самое «среднее» (наименее искажённое):
-    то, что больше всех похоже на остальные."""
+    то, что больше всех похоже на остальные. Ник берётся отдельно — самый полный: распознавание
+    чаще теряет буквы, чем добавляет, и с текстом «посредине» приходил ник «[rikel …]» вместо «[Arikel …]»."""
     if len(lines) <= 2:
-        return max(lines, key=lambda line: len(line.text))
-    keys = [message_key(line.text) for line in lines]
+        text_line = max(lines, key=lambda line: len(line.text))
+    else:
+        keys = [message_key(line.text) for line in lines]
 
-    def score(index: int) -> float:
-        return sum(difflib.SequenceMatcher(None, keys[index], other).ratio()
-                   for j, other in enumerate(keys) if j != index)
+        def score(index: int) -> float:
+            return sum(difflib.SequenceMatcher(None, keys[index], other).ratio()
+                       for j, other in enumerate(keys) if j != index)
 
-    return lines[max(range(len(lines)), key=lambda i: (score(i), len(keys[i])))]
+        text_line = lines[max(range(len(lines)), key=lambda i: (score(i), len(keys[i])))]
+    names = [header_key(line.header) for line in lines]
+    best = max(range(len(lines)), key=lambda i: (len(names[i]), names.count(names[i]), lines[i] is text_line))
+    if names[best] == header_key(text_line.header):
+        return text_line
+    return ChatLine(lines[best].header, text_line.text, lines[best].numbered_channel)
+
+
+def restore_clipped_name(header: str, known_names) -> str:
+    """Распознавание потеряло букву ника во всех прочтениях («[rikel Toreador]»), а этот игрок недавно
+    писал с полным ником — подставляем полный. Только если ник ровно на одну букву короче знакомого
+    и такой знакомый один; знакомые ники и ники длиннее не трогаем (обрезанный не заменит полный)."""
+    name = player_name(header)
+    if len(name) < 4 or is_addon_header(header):
+        return header
+    lowered = name.lower()
+    known = {known_name for known_name in known_names if known_name}
+    if lowered in {known_name.lower() for known_name in known}:
+        return header
+    candidates = {known_name for known_name in known if len(known_name) == len(name) + 1
+                  and _edit_distance(known_name.lower(), lowered) == 1}
+    if len(candidates) != 1:
+        return header
+    full = candidates.pop()
+    at = header.rfind(name)
+    return header[:at] + full + header[at + len(name):]
 
 
 def similar(a: str, b: str, threshold: float) -> bool:
