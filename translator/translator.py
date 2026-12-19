@@ -62,7 +62,7 @@ DEBUG_IMAGE_PATH = os.path.join(APP_DIR, "last_capture.png")
 DEBUG_TEXT_PATH = os.path.join(APP_DIR, "last_ocr.txt")
 ACTIVITY_LOG_PATH = os.path.join(APP_DIR, "activity.log")
 
-APP_VERSION = "1.5.61"
+APP_VERSION = "1.5.62"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 DEFAULT_CONFIG = {
@@ -97,7 +97,7 @@ DEFAULT_CONFIG = {
     "hotkeys_only_in_game": True,
     "profanity": True,  # мат переводить матом (выкл — мягкие слова: damn, vaya, блин, чёрт)
     "translate_addon_messages": False,  # «LFG Forever: …», «DBM: …» — по умолчанию не переводим
-    "explain_slang": True,  # игровые сокращения — с пояснением в скобках; выкл — просто остаются как написаны
+    "explain_slang": True,  # игровые сокращения — с пояснением в скобках; выкл — остаются как написаны (np, thx… переводятся)
     "skip_yells": True,  # «Не переводить крики»: красные /крик («[Имя] кричит: …») не переводятся
     "anonymous_stats": True,  # раз в несколько часов: случайный номер установки, версия, число переводов
     "install_id": "",  # случайный номер установки (не связан с игроком) — создаётся при первом запуске
@@ -3618,7 +3618,7 @@ class BaseUI:
                 self.config["explain_slang"] = not self.config.get("explain_slang", True)
                 save_config(self.config)
                 self.show_notice("Сокращения поясняются в скобках" if self.config["explain_slang"]
-                                 else "Сокращения остаются как написаны, без пояснений")
+                                 else "Игровые сокращения остаются как написаны, без пояснений")
             elif event[1] == "toggle_language":
                 self.config["show_language"] = not self.config.get("show_language", False)
                 save_config(self.config)

@@ -330,6 +330,26 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(ocr.name_color(self._frame(ocr, (20, 20, 20), [(0, 200, party)]), line), "")
         self.assertIsNone(ocr.name_color(self._frame(ocr, (20, 20, 20), stripes), L("без имени", 200)))
 
+    def test_line_color_ignores_white_name(self):
+        """Белый ник жреца ярче оранжевого текста рейда: цвет строки — по тексту, иначе перенос не приклеится."""
+        import ocr
+        priest, raid = (255, 255, 255), (255, 127, 0)
+        frame = self._frame(ocr, (20, 20, 20), [(0, 40, raid), (40, 150, priest), (150, 200, raid)])
+        line = core.OcrLine("[Рейд] [Mira Holt]: hey guys, i need the", 0, 199, 0, 15, name_box=(40, 150))
+        line.color = ocr.text_color(frame, line)
+        self.assertLess(max(abs(a - b) for a, b in zip(line.color, raid)), 30, line.color)
+        wrapped = core.OcrLine("shoulders. can we go?", 0, 120, 16, 31)
+        wrapped.color = ocr.text_color(self._frame(ocr, (20, 20, 20), [(0, 200, raid)]),
+                                       core.OcrLine("x", 0, 199, 0, 15))
+        line.right = 190
+        self.assertEqual(core.assemble_messages([line, wrapped], 200),
+                         ["[Рейд] [Mira Holt]: hey guys, i need the shoulders. can we go?"])
+        # по всей строке (так было до 1.5.62) — почти белый, и перенос не приклеивался
+        whole = core.OcrLine("x", 0, 199, 0, 15)
+        whole.color = ocr.text_color(frame, whole)
+        self.assertGreater(whole.color[2], 150)
+        self.assertFalse(core._same_color(whole, wrapped))
+
     def _overlay(self, **config):
         import queue
         import translator as t
@@ -1641,7 +1661,10 @@ class StatusIconOffTest(unittest.TestCase):
         t.CONFIG_PATH = path
         try:
             config = t.load_config()
-            stored = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else None
+            stored = None
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    stored = json.load(fh)
         finally:
             t.CONFIG_PATH = old
         return config, stored
@@ -1662,3 +1685,22 @@ class StatusIconOffTest(unittest.TestCase):
     def test_turned_on_again_stays_on(self):
         config, stored = self._load({"show_status_icon": True, "status_icon_off_once": True, "install_id": "x"})
         self.assertTrue(config["show_status_icon"])
+
+
+class ChatAbbreviationsTest(unittest.TestCase):
+    """Сокращения из обычной переписки переводятся и при выключенных пояснениях; игровые — остаются."""
+
+    def test_np_means_no_problem(self):
+        self.assertEqual(core.expand_abbreviations("np for me"), "no problem for me")
+        self.assertEqual(core.expand_abbreviations("np"), "no problem")
+        self.assertEqual(core.expand_abbreviations("ok np"), "ok no problem")
+        self.assertEqual(core.expand_abbreviations("np jakis item"), "np jakis item")  # польское «например»
+        self.assertEqual(core.expand_abbreviations("np. ten miecz"), "np. ten miecz")
+        self.assertEqual(core.expand_abbreviations("wp all"), "well played all")
+
+    def test_chat_words_are_translated_when_notes_are_off(self):
+        import wowslang
+        for text in ("np for me", "thx all", "brb 2 min", "idk", "gz", "omw", "wp"):
+            self.assertEqual(wowslang.protect_incoming(text, keep_all=True)[1], [], text)
+        self.assertEqual(wowslang.protect_incoming("lfm tank wts", keep_all=True)[1], ["lfm", "wts"])
+        self.assertEqual(wowslang.protect_incoming("afk 5 min, gg", keep_all=True)[1], ["afk", "gg"])

@@ -311,6 +311,7 @@ ABBREVIATIONS = {
     # «ok bb guys» → Яндекс: «ребята из Би-би-си»; «go dunge» → нейросеть: «го в дцж»
     "bb": "bye", "cya": "see you", "gn": "good night", "gl": "good luck", "hf": "have fun", "dunge": "dungeon",
     "oom": "out of mana", "rdy": "ready", "nvm": "never mind", "atm": "at the moment",
+    "wp": "well played", "irl": "in real life", "imo": "in my opinion",
     "dsl": "désolé", "slt": "salut", "bjr": "bonjour", "jsp": "je sais pas", "stp": "s'il te plaît",
     "grax": "gracias", "xq": "porque", "tmb": "también", "tmbn": "también",
     "vlw": "valeu", "blz": "beleza", "vc": "você", "mds": "meu deus",
@@ -460,9 +461,24 @@ def _toilet(text: str) -> str:
     return _WC_RE.sub("toilet", text) if _AWAY_RE.search(text) else text
 
 
+_NP_RE = re.compile(r"\bnp\b(?!\.)", re.IGNORECASE)
+
+
+def _no_problem(text: str) -> str:
+    """«np» — «no problem» в английском чате («np for me» → «для меня без проблем»). У поляков «np» —
+    «например» (чаще «np.»), их не трогаем: только рядом с английскими словами или в коротком ответе."""
+    if not _NP_RE.search(text) or _POLISH_RE.search(text) or not text.isascii():
+        return text
+    rest = _NP_RE.sub(" ", text)
+    if _ENGLISH_HINT_RE.search(rest) or len(re.findall(r"[a-z']+", text.lower())) <= 2:
+        return _NP_RE.sub("no problem", text)
+    return text
+
+
 def expand_abbreviations(text: str) -> str:
     text = _toilet(text)
     text = _thank_you(text)
+    text = _no_problem(text)
     text = _chest_piece(text)
     for pattern, repl in _GAME_RULES:
         text = pattern.sub(repl, text)

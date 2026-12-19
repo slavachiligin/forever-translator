@@ -287,11 +287,12 @@ _IN_RE = re.compile(r"(?<![\w>{.])(" + "|".join(sorted((re.escape(k) for k in NO
                     + r")(?![\w>}]|\.\d)", re.IGNORECASE)
 
 
-# Чатовые сокращения, которые при выключенных пояснениях тоже остаются как написаны (не переводятся).
-# «ty» не трогаем: у поляков и чехов это «ты».
+# Игровые сокращения, которые при выключенных пояснениях тоже остаются как написаны (не переводятся).
+# Сокращения из обычной переписки (np, thx, brb, idk, gz…) переводятся всегда: «np for me» → «для меня
+# без проблем», а не «np для меня». «ty» не трогаем: у поляков и чехов это «ты».
 CHAT_ABBR = {
-    "lf", "lfm", "lfg", "lf1m", "lf2m", "lf3m", "lf4m", "wts", "wtb", "wtt", "inv", "oom", "brb", "afk", "bio",
-    "gz", "grats", "thx", "np", "gg", "wp", "omw", "irl", "imo", "idk", "rdy", "inc", "cd", "cds", "aoe", "cc",
+    "lf", "lfm", "lfg", "lf1m", "lf2m", "lf3m", "lf4m", "wts", "wtb", "wtt", "inv", "oom", "afk",
+    "gg", "inc", "cd", "cds", "aoe", "cc",
     "dps", "dd", "ms", "os", "sr", "rez", "ress", "ah", "cod", "pl", "dot", "hot",
 }
 _MONEY_RE = re.compile(r"(?<![\w{])\d+[gsc](?![\w}])", re.IGNORECASE)  # 20g, 5s, 50c

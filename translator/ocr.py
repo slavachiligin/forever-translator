@@ -122,18 +122,28 @@ def save_png(frame: Frame, path: str) -> None:
 
 
 def text_color(frame: Frame, line: core.OcrLine) -> tuple[int, int, int] | None:
-    """Средний цвет самых ярких пикселей строки — это буквы (обводка и фон темнее)."""
+    """Средний цвет самых ярких пикселей строки — это буквы (обводка и фон темнее).
+
+    Ник не в счёт: он цвета класса, и белый ник жреца ярче оранжевого текста рейда — строка
+    считалась «белой», и её переносы (они цвета канала) не приклеивались к сообщению."""
     x0, y0 = max(0, int(line.left)), max(0, int(line.top))
     x1, y1 = min(frame.width, int(line.right) + 1), min(frame.height, int(line.bottom) + 1)
     if x1 <= x0 or y1 <= y0:
         return None
+    spans = [(x0, x1)]
+    if line.name_box is not None:
+        name0, name1 = int(line.name_box[0]), int(line.name_box[1]) + 1
+        rest = [(a, b) for a, b in ((x0, min(x1, name0)), (max(x0, name1), x1)) if b - a >= 4]
+        if rest:
+            spans = rest
     pixels = []
     data, width = frame.bgra, frame.width
     for yy in range(y0, y1):
-        start, end = (yy * width + x0) * 4, (yy * width + x1) * 4
-        for i in range(start, end, 8):  # каждый второй пиксель — хватает и быстрее
-            b, g, r = data[i], data[i + 1], data[i + 2]
-            pixels.append((r + g + b, r, g, b))
+        for a, b in spans:
+            start, end = (yy * width + a) * 4, (yy * width + b) * 4
+            for i in range(start, end, 8):  # каждый второй пиксель — хватает и быстрее
+                b_, g, r = data[i], data[i + 1], data[i + 2]
+                pixels.append((r + g + b_, r, g, b_))
     if not pixels:
         return None
     pixels.sort(reverse=True)
